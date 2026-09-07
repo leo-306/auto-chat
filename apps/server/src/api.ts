@@ -36,7 +36,8 @@ export async function buildServer(
   events = new EventHub(),
   logger: FastifyServerOptions["logger"] = true
 ): Promise<FastifyInstance> {
-  const app = Fastify({ logger, bodyLimit: 50 * 1024 * 1024 });
+  // 视频以 Base64 JSON 上传，会比原始 MP4 膨胀约 1/3；30s 成片可能超过 50 MB 请求体。
+  const app = Fastify({ logger, bodyLimit: 100 * 1024 * 1024 });
   await app.register(cors, { origin: true });
 
   // 未打包加载的插件改了代码必须重新加载一次，否则跑的还是老 background/content。
