@@ -3297,7 +3297,14 @@ document.addEventListener("click", event => {
   if (!isExtensionContextAlive()) return;
   if (!(event.target instanceof Element)) return;
   const card = event.target.closest<HTMLElement>(DOUBAO_VIDEO_CARD_SELECTOR);
-  if (!card) return;
+  if (!card) {
+    // 预览大图是 body 级浮层，不在任何 block-video- 卡片里，上面这条按卡片找的够不到它。
+    handleDoubaoPreviewVideoDownload(event);
+    return;
+  }
+  // 预览浮层是 portal，取不到 data-message-id，但用户必是先点这张卡片才打开预览的。
+  // 把这次点开的卡片 message_id 记下来，供预览里点下载时兜底对号（见 handleDoubaoPreviewVideoDownload）。
+  rememberDoubaoPreviewMessageId(card);
   const action = findDoubaoVideoDownloadAction(card);
   if (!action || !(action.contains(event.target) || event.target.contains(action))) return;
 
@@ -3348,6 +3355,124 @@ document.addEventListener("click", event => {
   });
   void saveDoubaoUnwatermarkedVideo(matched, action);
 }, true);
+
+// 预览大图浮层是 body 级 portal，不在任何 block-video- 卡片里，上面那条按卡片找的拦截
+// 够不到它 —— 从预览里点下载一直存的是带台标的播放流。这里把同一套「认下载按钮 + 按
+// objectId 对号 + 取无水印字节」的逻辑接到预览浮层上。
+//
+// 图片预览天然不受影响：它没有 <video>，findDoubaoPreviewVideo 返回 null 就原样放行，
+// 图片本来就走主世界 URL 钩子，存下来的已经是无水印原图。
+//
+// 打开当前预览时点的那张视频卡片的 message_id。预览浮层是 portal 取不到自己的 id，
+// 而它必由点某张 block-video- 卡片打开，所以「最近点的视频卡片」就是浮层里这条。
+let doubaoPreviewMessageId = "";
+
+function rememberDoubaoPreviewMessageId(card: HTMLElement): void {
+  const messageId = doubaoCardMessageId(card);
+  if (messageId) doubaoPreviewMessageId = messageId;
+}
+
+function handleDoubaoPreviewVideoDownload(event: Event): void {
+  if (!(event.target instanceof Element)) return;
+  // 先确认这是「视频预览」：浮层里可见、且不在聊天区卡片内的 <video> 就是当前预览这条。
+  const video = findDoubaoPreviewVideo();
+  if (!video) return;
+  const action = findDoubaoPreviewVideoDownloadAction(event.target);
+  if (!action) {
+    // 视频预览开着，但点击点向上没认出下载按钮：可能点的是别处（关闭/进度条/空白），
+    // 也可能预览的下载图标又换了 path。节流记一次点击链路特征，方便对着线上 DOM 补识别器。
+    maybeLogDoubaoPreviewActionMiss(event.target);
+    return;
+  }
+  // 预览浮层的 <video> 播的是第三档转码，objectId 采集里根本没有；浮层又取不到 message_id，
+  // 于是宽高/时长常常在好几条候选间分不开 —— 单靠浮层自身的指纹必然 no_match（线上实测）。
+  // 用打开这次预览时点的那张卡片的 message_id 兜底：它和候选侧的 message_id 同源，最可靠。
+  const target = doubaoVideoTargetOf(video);
+  if (!target.messageId && doubaoPreviewMessageId) target.messageId = doubaoPreviewMessageId;
+  const matched = matchResolvedVideo(doubaoResolvedVideos, target);
+  if (!matched) {
+    // 刷新后立刻开预览点下载会撞上空窗：fallback_api 收到了但 background 还没解出元信息。
+    // 有没解析完的候选就先拦住等；否则记诊断放行 —— 对不上号宁可带水印也不能存错。
+    const pendingCount = doubaoFallbackApis.filter(url =>
+      !doubaoResolvedVideos.some(resolved => resolved.fallbackApi === url)).length;
+    if (pendingCount > 0) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void waitForDoubaoVideoThenSave(target, action, pendingCount);
+      return;
+    }
+    void debugLog("doubaoPreviewVideoNoMatch", {
+      target,
+      rememberedMessageId: doubaoPreviewMessageId,
+      videoSrc: (video.currentSrc || video.getAttribute("src") || "").slice(0, 160),
+      candidates: doubaoResolvedVideos.map(describeResolvedVideo),
+      diag: doubaoVideoDiag
+    });
+    return;
+  }
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  void debugLog("doubaoManualVideoMatched", {
+    from: "preview",
+    reason: matched.reason,
+    messageId: matched.video.messageId ?? "",
+    width: matched.video.width,
+    height: matched.video.height,
+    duration: matched.video.duration
+  });
+  void saveDoubaoUnwatermarkedVideo(matched, action);
+}
+
+// 从点击点向上找最近的下载按钮：预览浮层的按钮和卡片悬停条共用同一批识别器（视频下载
+// 图标 path / 图片预览下载图标 / download·保存 文案）。只向上找有限几层，避免
+// isDoubaoDownloadControl 把某个 outerHTML 里正好带 download 字样的大容器也算进来。
+function findDoubaoPreviewVideoDownloadAction(target: Element): HTMLElement | null {
+  let node: Element | null = target;
+  for (let depth = 0; node instanceof HTMLElement && depth < 6; depth += 1) {
+    if (hasDoubaoVideoDownloadIcon(node) || hasDoubaoDownloadIcon(node) || isDoubaoDownloadControl(node)) {
+      return node.closest<HTMLElement>("button,[role='button']") ?? node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
+// 预览浮层里可见、且不在聊天区 block-video- 卡片内的 <video>。聊天区悬停残留的 <video>
+// 都在卡片内，会被排除；取面积最大的那个，预览大图就是页面上最大的一块视频。
+function findDoubaoPreviewVideo(): HTMLVideoElement | null {
+  const videos = [...document.querySelectorAll("video")].filter(video =>
+    isPresentInLayout(video) && !video.closest(DOUBAO_VIDEO_CARD_SELECTOR));
+  if (videos.length === 0) return null;
+  return videos.reduce((best, video) => (videoRectArea(video) > videoRectArea(best) ? video : best));
+}
+
+function videoRectArea(video: HTMLVideoElement): number {
+  const rect = video.getBoundingClientRect();
+  return rect.width * rect.height;
+}
+
+// 预览下载按钮没认出来时的取证：把点击点向上几层里带 svg 的元素记下来（tag / class /
+// 图标 path），去重后最多记几条，够对着线上 DOM 把识别器补上。和 describeDoubaoVideoCard
+// 一个思路 —— 图标 path 每次发版都可能换，看不到实时 DOM 时靠这条日志跟。
+const doubaoPreviewActionMissLogged = new Set<string>();
+function maybeLogDoubaoPreviewActionMiss(target: Element): void {
+  const chain: string[] = [];
+  let node: Element | null = target;
+  for (let depth = 0; node instanceof HTMLElement && depth < 6; depth += 1) {
+    if (node.querySelector("svg")) {
+      const paths = [...node.querySelectorAll("svg path")]
+        .slice(0, 4)
+        .map(path => (path.getAttribute("d") ?? "").slice(0, 24));
+      chain.push(`${node.tagName.toLowerCase()}|${elementClassName(node).slice(0, 40)}|${paths.join(",")}`);
+    }
+    node = node.parentElement;
+  }
+  if (chain.length === 0) return;
+  const key = chain.join(" / ");
+  if (doubaoPreviewActionMissLogged.has(key) || doubaoPreviewActionMissLogged.size >= 8) return;
+  doubaoPreviewActionMissLogged.add(key);
+  void debugLog("doubaoPreviewVideoActionMiss", { chain });
+}
 
 // 已经采集到、但 background 还没解出元信息的候选。卡片上没有 message_id 时一律不拦：
 // 分不清那些待解析的候选是不是这条视频，拦了反而可能存错。
