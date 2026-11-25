@@ -17,6 +17,7 @@ import {
   readGeminiVideoRatio
 } from "./geminiVideo.js";
 import { answerGptImagePreferenceComparisons } from "./gptPreference.js";
+import { findGptConversationTurns, gptConversationTurnRole } from "./gptConversation.js";
 import {
   doubaoModelTriggerName,
   isDoubaoModelSelected,
@@ -1165,7 +1166,7 @@ async function debugInspect(jobId?: string): Promise<DebugInspectResult> {
 }
 
 function findLatestJobId(): string | null {
-  const matches = [...document.querySelectorAll<HTMLElement>("[data-message-author-role='user'], section[data-turn='user'], user-query, [data-message-id]")]
+  const matches = findConversationTurns().filter(isUserTurn)
     .map(node => (node.innerText || "").match(/JOB_ID:\s*([^\s]+)/)?.[1])
     .filter((value): value is string => Boolean(value));
   return matches.at(-1) ?? null;
@@ -1573,14 +1574,14 @@ function imageKey(image: HTMLImageElement): string {
 }
 
 function findJobUserTurn(jobId: string): HTMLElement | null {
-  const message = [...document.querySelectorAll<HTMLElement>("[data-message-author-role='user'], user-query, [data-message-id]")]
-    .find(node => (node.innerText || "").includes(`JOB_ID: ${jobId}`));
-  return message?.closest<HTMLElement>("section[data-turn='user'], [data-turn='user'], [data-testid^='conversation-turn'], user-query, [data-message-id]") ?? message ?? null;
+  return findJobConversationScope(jobId)?.user ?? null;
 }
 
 function findConversationTurns(): HTMLElement[] {
   const sectionTurns = [...document.querySelectorAll<HTMLElement>("section[data-turn]")];
   if (sectionTurns.length > 0) return sectionTurns;
+  const gptTurns = findGptConversationTurns(document);
+  if (gptTurns.length > 0) return gptTurns;
   // dual-model-response appears in place of model-response when Gemini runs
   // an A/B response-quality comparison ("Which response is more helpful?"),
   // rendering two full candidate answers (each with its own image) side by
@@ -1593,7 +1594,8 @@ function findConversationTurns(): HTMLElement[] {
 }
 
 function isUserTurn(node: HTMLElement): boolean {
-  return node.getAttribute("data-turn") === "user" ||
+  return gptConversationTurnRole(node) === "user" ||
+    node.getAttribute("data-turn") === "user" ||
     node.getAttribute("data-message-author-role") === "user" ||
     node.tagName.toLowerCase() === "user-query" ||
     Boolean(node.querySelector("[data-message-author-role='user']")) ||
@@ -1601,7 +1603,8 @@ function isUserTurn(node: HTMLElement): boolean {
 }
 
 function isAssistantTurn(node: HTMLElement): boolean {
-  return node.getAttribute("data-turn") === "assistant" ||
+  return gptConversationTurnRole(node) === "assistant" ||
+    node.getAttribute("data-turn") === "assistant" ||
     node.getAttribute("data-message-author-role") === "assistant" ||
     node.tagName.toLowerCase() === "model-response" ||
     node.tagName.toLowerCase() === "dual-model-response" ||

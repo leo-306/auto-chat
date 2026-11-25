@@ -1,0 +1,8 @@
+{
+  "id": "xhs_girl_xhs_girl_001",
+  "platform": "gemini",
+  "mode": "image",
+  "prompt": "3:4 竖版构图，一位 25 岁亚洲女生穿米白色针织开衫配浅蓝牛仔裤，站在街边咖啡店门口，手里拿着一杯拿铁，侧身回头微笑看镜头，自然光，真实生活摄影，单人半身构图，画面只包含这一张图片，小红书审美风格。",
+  "expectedImageCount": 1,
+  "sourceImages": []
+}
