@@ -10,11 +10,19 @@ export const DOUBAO_IMAGE_MODELS = [
   "Seedream 4.0"
 ] as const;
 
+// 不写 doubaoModel 时豆包生图用的默认模型。
+export const DOUBAO_DEFAULT_IMAGE_MODEL = "Seedream 5.5";
+
 export function readDoubaoModel(metadata: Record<string, unknown>): string | undefined {
   const value = metadata.doubaoModel;
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed ? trimmed : undefined;
+}
+
+// 图片模式专用：没配置就落到默认模型。视频模式不能用它，那边是 Seedance。
+export function readDoubaoImageModel(metadata: Record<string, unknown>): string {
+  return readDoubaoModel(metadata) ?? DOUBAO_DEFAULT_IMAGE_MODEL;
 }
 
 function normalize(value: string): string {

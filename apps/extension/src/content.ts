@@ -21,6 +21,7 @@ import { findGptConversationTurns, gptConversationTurnRole } from "./gptConversa
 import {
   doubaoModelOptionName,
   doubaoModelTriggerName,
+  readDoubaoImageModel,
   isDoubaoModelSelected,
   matchDoubaoModelOption,
   readDoubaoModel
@@ -1712,8 +1713,8 @@ async function fillPromptAndSendDoubao(job: Job): Promise<void> {
     if (job.mode === "image") {
       await enterDoubaoImageMode();
       await traceJob(job.id, "doubao_image_composer", await buildDoubaoComposerSnapshot("image_job_start"));
-      const model = readDoubaoModel(job.metadata);
-      if (model) await selectDoubaoModel(model, DOUBAO_MODEL_TRIGGER_SELECTOR, job.id);
+      // 没配模型就按默认的 Seedream 5.5 走，不再沿用页面上次选中的那个。
+      await selectDoubaoModel(readDoubaoImageModel(job.metadata), DOUBAO_MODEL_TRIGGER_SELECTOR, job.id);
     }
 
     if (job.mode === "video") {

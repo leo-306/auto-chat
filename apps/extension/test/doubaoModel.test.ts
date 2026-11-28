@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  DOUBAO_DEFAULT_IMAGE_MODEL,
   DOUBAO_IMAGE_MODELS,
   doubaoModelOptionName,
   doubaoModelTriggerName,
   isDoubaoModelSelected,
   matchDoubaoModelOption,
+  readDoubaoImageModel,
   readDoubaoModel
 } from "../src/doubaoModel.js";
 
@@ -23,6 +25,19 @@ describe("readDoubaoModel", () => {
     expect(readDoubaoModel({ doubaoModel: "   " })).toBeUndefined();
     expect(readDoubaoModel({ doubaoModel: 45 })).toBeUndefined();
     expect(readDoubaoModel({})).toBeUndefined();
+  });
+});
+
+describe("readDoubaoImageModel", () => {
+  it("没配模型时默认 Seedream 5.5", () => {
+    expect(DOUBAO_DEFAULT_IMAGE_MODEL).toBe("Seedream 5.5");
+    expect(readDoubaoImageModel({})).toBe("Seedream 5.5");
+    expect(readDoubaoImageModel({ doubaoModel: "   " })).toBe("Seedream 5.5");
+    expect(readDoubaoImageModel({ doubaoModel: 45 })).toBe("Seedream 5.5");
+  });
+
+  it("显式配置优先于默认值", () => {
+    expect(readDoubaoImageModel({ doubaoModel: "Seedream 4.5" })).toBe("Seedream 4.5");
   });
 });
 
