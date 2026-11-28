@@ -2812,7 +2812,12 @@ async function fetchImageElementBlob(image: HTMLImageElement): Promise<Blob> {
 // A long-lived port gets background to explicitly ack "listening now"
 // before asking it to click, then deliver the final result as a second
 // message once the download has actually been captured.
-async function requestTrustedClickDownload(point: { x: number; y: number }, failureLabel: string): Promise<Blob> {
+async function requestTrustedClickDownload(
+  measure: () => { x: number; y: number } | null,
+  failureLabel: string
+): Promise<Blob> {
+  const firstPoint = measure();
+  if (!firstPoint) throw new Error(`${failureLabel}: 下载按钮在视口里没有可见位置。`);
   return new Promise((resolve, reject) => {
     const port = chrome.runtime.connect({ name: "image-download-capture" });
     let settled = false;
@@ -2830,6 +2835,12 @@ async function requestTrustedClickDownload(point: { x: number; y: number }, fail
     };
 
     port.onMessage.addListener((message: { type: string; ok?: boolean; contentType?: string; base64?: string; error?: string }) => {
+      if (message.type === "NEED_DOWNLOAD_POINT") {
+        // chrome.debugger 一挂上就会多出调试提示栏，视口高度变了，attach 之前量的坐标会偏；
+        // 所以 background 挂好之后回一个 NEED_DOWNLOAD_POINT，我们在这个视口状态下现量。
+        port.postMessage({ type: "DOWNLOAD_POINT", point: measure() ?? firstPoint });
+        return;
+      }
       if (message.type === "RESULT") {
         if (message.ok && message.contentType && message.base64) {
           finishOk(base64ToBlob(message.base64, message.contentType));
@@ -2841,7 +2852,7 @@ async function requestTrustedClickDownload(point: { x: number; y: number }, fail
     port.onDisconnect.addListener(() => {
       finishError("Connection to the extension background script was lost before the download completed.");
     });
-    port.postMessage({ type: "REQUEST_IMAGE_DOWNLOAD", point });
+    port.postMessage({ type: "REQUEST_IMAGE_DOWNLOAD", point: firstPoint });
   });
 }
 
@@ -2907,9 +2918,8 @@ function elementViewportPoint(element: HTMLElement): { x: number; y: number } | 
 async function downloadGeminiFullSizeImage(image: HTMLImageElement): Promise<Blob> {
   const button = findGeminiDownloadButton(image);
   if (!button) throw new Error("Gemini's \"Download full-sized image\" button was not found for this image.");
-  const point = elementCenterPoint(button);
-  if (!point) throw new Error("Gemini's \"Download full-sized image\" button has no on-screen position to click.");
-  return requestTrustedClickDownload(point, "Gemini full-size image download");
+  if (!elementCenterPoint(button)) throw new Error("Gemini's \"Download full-sized image\" button has no on-screen position to click.");
+  return requestTrustedClickDownload(() => elementViewportPoint(button), "Gemini full-size image download");
 }
 
 
@@ -2970,7 +2980,7 @@ async function downloadDoubaoImage(image: HTMLImageElement): Promise<Blob> {
     const point = elementCenterPoint(saveButton);
     await debugLog("doubaoPreviewSaveButtonPoint", { point });
     if (!point) throw new Error("Doubao's image preview save button has no on-screen position to click.");
-    const blob = await requestTrustedClickDownload(point, "Doubao image download");
+    const blob = await requestTrustedClickDownload(() => elementViewportPoint(saveButton), "Doubao image download");
     await debugLog("fetchBestImageBlob:doubao real download succeeded", { size: blob.size, type: blob.type });
     return blob;
   } finally {
@@ -3068,7 +3078,8 @@ async function downloadGeminiVideo(card: HTMLElement): Promise<Blob> {
   const point = elementCenterPoint(action);
   await debugLog("geminiVideoDownloadActionPoint", { point, action: describeNodeForTrace(action) });
   if (!point) throw new Error("Gemini 视频下载按钮没有可点击的屏幕坐标。");
-  const blob = await requestTrustedClickDownload(point, "Gemini video download");
+  const measureVideoAction = () => elementViewportPoint(action);
+  const blob = await requestTrustedClickDownload(measureVideoAction, "Gemini video download");
   if (blob.size === 0) throw new Error("Gemini 视频下载得到的是空文件。");
   return blob;
 }
@@ -3400,7 +3411,7 @@ async function downloadGptFullSizeImage(image: HTMLImageElement): Promise<Blob> 
     const point = elementCenterPoint(downloadButton);
     await debugLog("downloadButtonPoint", { point });
     if (!point) throw new Error("ChatGPT's share sheet \"Download\" button has no on-screen position to click.");
-    const blob = await requestTrustedClickDownload(point, "ChatGPT full-size image download");
+    const blob = await requestTrustedClickDownload(() => elementViewportPoint(downloadButton), "ChatGPT full-size image download");
     await debugLog("requestTrustedClickDownload", { ok: true, size: blob.size, type: blob.type });
     return blob;
   } catch (error) {

@@ -1051,9 +1051,11 @@ chrome.runtime.onConnect.addListener(port => {
       resolveClickPoint = null;
       return;
     }
-    if (message?.type === "REQUEST_IMAGE_DOWNLOAD" && message.point) {
-      const point = message.point;
-      const turn = downloadQueueTail.then(() => captureOneDownload(port, () => dispatchTrustedClick(tabId, point)));
+    if (message?.type === "REQUEST_IMAGE_DOWNLOAD") {
+      const point = message.point as { x: number; y: number } | undefined;
+      // 坐标要在 attach 之后再量一次：debugger 挂上会多出调试提示栏，视口变矮，
+      // 贴底/居中的按钮会整体位移（实测底部按钮会飞 48px），attach 前的坐标就打到空气上了。
+      const turn = downloadQueueTail.then(() => captureOneDownload(port, () => dispatchTrustedClickAfterMeasure(port, tabId, point)));
       // Swallow rejections in the chain itself so one failed/aborted capture
       // doesn't permanently jam the queue for requests behind it.
       downloadQueueTail = turn.catch(() => {});
@@ -1097,11 +1099,56 @@ async function dispatchTrustedClick(tabId: number, point: { x: number; y: number
   }
 }
 
+function awaitDownloadPoint(
+  port: chrome.runtime.Port,
+  fallback: { x: number; y: number } | undefined
+): Promise<{ x: number; y: number } | null> {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (point: { x: number; y: number } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      port.onMessage.removeListener(listener);
+      resolve(point);
+    };
+    const listener = (message: { type?: string; point?: { x: number; y: number } }) => {
+      if (message?.type === "DOWNLOAD_POINT") finish(message.point ?? fallback ?? null);
+    };
+    const timer = setTimeout(() => finish(fallback ?? null), DOWNLOAD_POINT_TIMEOUT_MS);
+    port.onMessage.addListener(listener);
+    try {
+      port.postMessage({ type: "NEED_DOWNLOAD_POINT" });
+    } catch {
+      finish(fallback ?? null);
+    }
+  });
+}
+
+// attach 之后先要一份「当前视口」下的坐标再点：调试提示栏出现/消失都会让坐标飘。
+async function dispatchTrustedClickAfterMeasure(
+  port: chrome.runtime.Port,
+  tabId: number,
+  fallback?: { x: number; y: number }
+): Promise<void> {
+  const target = { tabId };
+  await chrome.debugger.attach(target, "1.3");
+  try {
+    const point = await awaitDownloadPoint(port, fallback);
+    if (!point) throw new Error("挂上 debugger 之后没量到下载按钮的坐标。");
+    await dispatchTrustedClickAt(target, point);
+  } finally {
+    await chrome.debugger.detach(target).catch(() => {});
+  }
+}
+
 // 豆包视频卡片的下载按钮只在鼠标真的悬停在卡片上时才出现，合成事件和 CSS :hover
 // 都指望不上；而且 debugger 一挂上来会多出一条调试提示栏，视口高度变了，挂之前量的
 // 坐标就偏了。所以整个「悬停 → 量坐标 → 点击」都在同一次 attach 里完成：
 // 先把真实指针挪到卡片中心，再让 content script 在这个状态下回传按钮坐标。
 const HOVER_MEASURE_TIMEOUT_MS = 12_000;
+// attach 之后回头要坐标的等待时间；content 那边是同步量，给 2 秒足够，超时退回 attach 前的点。
+const DOWNLOAD_POINT_TIMEOUT_MS = 2_000;
 
 async function dispatchTrustedHoverClick(
   port: chrome.runtime.Port,
