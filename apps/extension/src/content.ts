@@ -19,11 +19,17 @@ import {
 import { answerGptImagePreferenceComparisons } from "./gptPreference.js";
 import { findGptConversationTurns, gptConversationTurnRole } from "./gptConversation.js";
 import {
+  doubaoModelOptionName,
   doubaoModelTriggerName,
   isDoubaoModelSelected,
   matchDoubaoModelOption,
   readDoubaoModel
 } from "./doubaoModel.js";
+import {
+  DOUBAO_IMAGE_MODE_LABELS,
+  DOUBAO_VIDEO_MODE_LABELS,
+  doubaoElementMatchesMode
+} from "./doubaoMode.js";
 import {
   DOUBAO_VIDEO_MAX_DURATION_SECONDS,
   DOUBAO_VIDEO_MIN_DURATION_SECONDS,
@@ -36,15 +42,6 @@ import {
   readDoubaoVideoDurationSeconds,
   readDoubaoVideoRatio
 } from "./doubaoVideo.js";
-import {
-  DOUBAO_FALLBACK_API_MESSAGE,
-  DOUBAO_VIDEO_DIAG_MESSAGE,
-  isAllowedFallbackApiUrl,
-  matchResolvedVideo,
-  videoIdOf,
-  videoObjectIdOf
-} from "./doubaoVideoWatermark.js";
-import type { DoubaoResolvedVideo, DoubaoVideoMatch, DoubaoVideoTarget } from "./doubaoVideoWatermark.js";
 import {
   hasGptUnavailableContentMessage,
   isGptConversationPath,
@@ -130,97 +127,10 @@ type CollectedVideo = {
   contentType: string;
   byteLength: number;
   sha256: string;
-  acquisition: "doubao_video_download" | "doubao_video_unwatermarked" | "gemini_video_download";
+  acquisition: "doubao_video_download" | "gemini_video_download";
 };
 
 type DownloadedVideo = { blob: Blob; acquisition: CollectedVideo["acquisition"] };
-
-// 无水印视频要用的 fallback_api 地址只有主世界看得到（在 doubaoWatermarkPage.ts 里从接口
-// 响应里收集），通过 postMessage 递到这里。一条聊天记录里往前翻会有好几条视频，所以顺序
-// 不当依据：收齐之后交给 background 全部解成元信息，用的时候按宽高/时长对号。
-const doubaoFallbackApis: string[] = [];
-const DOUBAO_FALLBACK_API_LIMIT = 64;
-// 每条候选是从哪个钩子来的（json_parse / fetch_body / fetch_request / xhr_* / inline_script），
-// 候选收不全时这是唯一能指向「哪条采集路径没生效」的线索。
-const doubaoFallbackApiSources = new Map<string, string>();
-// 每条候选在响应里归属的消息 id。DOM 卡片祖先上挂的 data-message-id 和它同源，
-// 是唯一能精确对号的钥匙，宽高/时长/objectId 都只是间接指纹。
-const doubaoFallbackApiMessageIds = new Map<string, string>();
-// 主世界看见的相关请求概况，只进日志。
-const doubaoVideoDiag: Record<string, unknown>[] = [];
-const DOUBAO_VIDEO_DIAG_LIMIT = 40;
-// background 解好的候选元信息（不含直链），手动点下载时要在同一个事件里查表，所以必须先备好。
-let doubaoResolvedVideos: DoubaoResolvedVideo[] = [];
-let doubaoResolveTimer = 0;
-
-window.addEventListener("message", event => {
-  if (event.source !== window) return;
-  const data = event.data as { type?: unknown; url?: unknown; source?: unknown; messageId?: unknown } | null;
-  if (!data) return;
-  if (data.type === DOUBAO_VIDEO_DIAG_MESSAGE) {
-    const { type: _type, ...detail } = data as Record<string, unknown>;
-    if (doubaoVideoDiag.length < DOUBAO_VIDEO_DIAG_LIMIT) doubaoVideoDiag.push(detail);
-    return;
-  }
-  if (data.type !== DOUBAO_FALLBACK_API_MESSAGE || typeof data.url !== "string") return;
-  // 主世界的消息任何页面脚本都能伪造，域名白名单必须在这边再走一遍。
-  if (!isAllowedFallbackApiUrl(data.url)) return;
-  const messageId = typeof data.messageId === "string" ? data.messageId : "";
-  if (doubaoFallbackApis.includes(data.url)) {
-    // 同一条地址被另一条采集路径又看见一次，这回认出了 message_id：只补 id，不重复解析。
-    if (!messageId || doubaoFallbackApiMessageIds.get(data.url)) return;
-    doubaoFallbackApiMessageIds.set(data.url, messageId);
-    for (const video of doubaoResolvedVideos) {
-      if (video.fallbackApi === data.url) video.messageId = messageId;
-    }
-    return;
-  }
-  doubaoFallbackApis.push(data.url);
-  doubaoFallbackApiSources.set(data.url, typeof data.source === "string" ? data.source : "");
-  if (messageId) doubaoFallbackApiMessageIds.set(data.url, messageId);
-  if (doubaoFallbackApis.length > DOUBAO_FALLBACK_API_LIMIT) {
-    const dropped = doubaoFallbackApis.shift();
-    if (dropped) {
-      doubaoFallbackApiSources.delete(dropped);
-      doubaoFallbackApiMessageIds.delete(dropped);
-    }
-  }
-  scheduleDoubaoVideoResolve();
-});
-
-// 一条消息里的候选是一串一串到的，等它们到齐再一次性解，省掉重复请求。
-function scheduleDoubaoVideoResolve(): void {
-  window.clearTimeout(doubaoResolveTimer);
-  doubaoResolveTimer = window.setTimeout(() => {
-    void resolveDoubaoVideos();
-  }, 800);
-}
-
-async function resolveDoubaoVideos(): Promise<DoubaoResolvedVideo[]> {
-  if (!isExtensionContextAlive() || doubaoFallbackApis.length === 0) return doubaoResolvedVideos;
-  try {
-    const response = await chrome.runtime.sendMessage({
-      type: "RESOLVE_DOUBAO_VIDEOS",
-      fallbackApis: [...doubaoFallbackApis]
-    }) as { ok?: boolean; videos?: DoubaoResolvedVideo[]; failures?: string[] } | undefined;
-    if (response?.ok && Array.isArray(response.videos)) {
-      // messageId 只有这一侧知道（background 拿到的只是地址列表），按 fallbackApi 补回去。
-      doubaoResolvedVideos = response.videos.map(video => ({
-        ...video,
-        messageId: doubaoFallbackApiMessageIds.get(video.fallbackApi) ?? ""
-      }));
-    }
-    void debugLog("doubaoVideosResolved", {
-      collected: doubaoFallbackApis.length,
-      resolved: doubaoResolvedVideos.length,
-      withMessageId: doubaoResolvedVideos.filter(video => video.messageId).length,
-      failures: response?.failures ?? []
-    });
-  } catch {
-    // 解不出来只是少一条无水印路径，下载仍然走页面自己那条。
-  }
-  return doubaoResolvedVideos;
-}
 
 class RetryableJobError extends Error {}
 
@@ -1401,7 +1311,16 @@ function monitorSnapshot(
     isInterrupted: state.isInterrupted,
     interruptedText: state.interruptedText || null,
     assistantTextLength: state.assistantText.length,
-    signature: state.signature
+    signature: state.signature,
+    // 豆包出图卡住时页面往往只在 toast/dialog 里说原因，抓一小段原文便于事后定位。
+    ...(job.platform === "doubao"
+      ? {
+        pageTail: (document.body?.innerText ?? "").replace(/\s+/g, " ").slice(-300),
+        dialogs: [...document.querySelectorAll<HTMLElement>("[role='dialog']")]
+          .filter(isVisible)
+          .map(element => (element.innerText ?? "").replace(/\s+/g, " ").slice(0, 200))
+      }
+      : {})
   };
 }
 
@@ -1792,8 +1711,9 @@ async function fillPromptAndSendDoubao(job: Job): Promise<void> {
   try {
     if (job.mode === "image") {
       await enterDoubaoImageMode();
+      await traceJob(job.id, "doubao_image_composer", await buildDoubaoComposerSnapshot("image_job_start"));
       const model = readDoubaoModel(job.metadata);
-      if (model) await selectDoubaoModel(model, DOUBAO_MODEL_TRIGGER_SELECTOR);
+      if (model) await selectDoubaoModel(model, DOUBAO_MODEL_TRIGGER_SELECTOR, job.id);
     }
 
     if (job.mode === "video") {
@@ -1806,7 +1726,7 @@ async function fillPromptAndSendDoubao(job: Job): Promise<void> {
         await report(job.id, "sending_prompt");
       }
       const model = readDoubaoModel(job.metadata);
-      if (model) await selectDoubaoModel(model, DOUBAO_VIDEO_MODEL_TRIGGER_SELECTOR);
+      if (model) await selectDoubaoModel(model, DOUBAO_VIDEO_MODEL_TRIGGER_SELECTOR, job.id);
       await applyDoubaoVideoParams(job);
     }
 
@@ -1837,8 +1757,11 @@ async function fillPromptAndSendDoubao(job: Job): Promise<void> {
 async function enterDoubaoImageMode(): Promise<void> {
   if (isDoubaoImageModeActive()) return;
 
-  const button = findDoubaoToolbarButton("图像生成");
-  if (!button) throw new Error("豆包「图像生成」按钮未找到。");
+  const button = await waitForDoubaoToolbarButton(DOUBAO_IMAGE_MODE_LABELS);
+  if (!button) {
+    await probeDoubaoComposer("image_mode_button_missing");
+    throw new Error(`豆包「${DOUBAO_IMAGE_MODE_LABELS[0]}」按钮未找到。`);
+  }
   button.click();
 
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -1856,8 +1779,8 @@ function isDoubaoImageModeActive(): boolean {
 async function enterDoubaoVideoMode(): Promise<void> {
   if (isDoubaoVideoModeActive()) return;
 
-  const button = findDoubaoToolbarButton("视频生成");
-  if (!button) throw new Error("豆包「视频生成」按钮未找到。");
+  const button = await waitForDoubaoToolbarButton(DOUBAO_VIDEO_MODE_LABELS);
+  if (!button) throw new Error(`豆包「${DOUBAO_VIDEO_MODE_LABELS[0]}」按钮未找到。`);
   button.click();
 
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -2018,10 +1941,18 @@ function readAppliedDoubaoVideoSeconds(): number | undefined {
   return parseDoubaoVideoParamsTrigger(text)?.seconds;
 }
 
-async function selectDoubaoModel(model: string, triggerSelector: string): Promise<void> {
+async function selectDoubaoModel(model: string, triggerSelector: string, jobId?: string): Promise<void> {
   const trigger = document.querySelector<HTMLElement>(triggerSelector);
-  if (!trigger) throw new Error("豆包「模型」按钮未找到，可能不在对应的生成模式。");
-  if (isDoubaoModelSelected(trigger.innerText ?? "", model)) return;
+  if (!trigger) {
+    const controls = describeDoubaoComposerControls();
+    await probeDoubaoComposer("model_trigger_missing");
+    throw new Error(`豆包「模型」按钮未找到，可能不在对应的生成模式。输入区控件：${controls.join(" | ")}`);
+  }
+  if (jobId) await traceJob(jobId, "doubao_model_trigger", { wanted: model, triggerText: trigger.innerText ?? "" });
+  if (isDoubaoModelSelected(trigger.innerText ?? "", model)) {
+    if (jobId) await traceJob(jobId, "doubao_model_already_selected", { wanted: model });
+    return;
+  }
 
   clickDoubaoControl(trigger);
   const menu = await waitUntilTruthy(() => {
@@ -2032,6 +1963,11 @@ async function selectDoubaoModel(model: string, triggerSelector: string): Promis
 
   try {
     const options = [...menu.querySelectorAll<HTMLElement>(DOUBAO_MENU_ITEM_SELECTOR)];
+    if (jobId) {
+      await traceJob(jobId, "doubao_model_menu", {
+        options: options.map(option => doubaoModelOptionName(option.innerText ?? ""))
+      });
+    }
     const match = matchDoubaoModelOption(options.map(option => option.innerText ?? ""), model);
     if ("errorMessage" in match) throw new Error(match.errorMessage);
     clickDoubaoControl(options[match.index]);
@@ -2053,6 +1989,12 @@ async function selectDoubaoModel(model: string, triggerSelector: string): Promis
     );
     throw new Error(`豆包模型未切换到「${model}」，当前仍是「${current || "未知"}」，可能需要更高权益。`);
   }
+  if (jobId) {
+    await traceJob(jobId, "doubao_model_applied", {
+      wanted: model,
+      triggerText: document.querySelector<HTMLElement>(triggerSelector)?.innerText ?? ""
+    });
+  }
 }
 
 // radix 的 trigger/menuitem 只监听 pointerdown/mouseup，单纯 .click() 不会展开。
@@ -2069,9 +2011,26 @@ function closeDoubaoDropdown(): void {
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
 }
 
-function findDoubaoToolbarButton(label: string): HTMLButtonElement | null {
-  return [...document.querySelectorAll<HTMLButtonElement>("button")]
-    .find(button => isVisible(button) && button.innerText?.trim() === label) ?? null;
+function findDoubaoToolbarButton(labels: readonly string[]): HTMLButtonElement | null {
+  return [...document.querySelectorAll<HTMLButtonElement>("button,[role='button']")]
+    .find(button => isVisible(button) && doubaoElementMatchesMode([
+      button.innerText,
+      button.getAttribute("aria-label"),
+      button.getAttribute("title")
+    ], labels)) ?? null;
+}
+
+// 打开标签页后 actionbar 是异步渲染的，按钮晚到几秒很常见，先等再报错。
+async function waitForDoubaoToolbarButton(
+  labels: readonly string[],
+  timeoutMs = 5_000
+): Promise<HTMLButtonElement | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const button = findDoubaoToolbarButton(labels);
+    if (button || Date.now() >= deadline) return button;
+    await sleep(300);
+  }
 }
 
 function findDoubaoSendButton(): HTMLButtonElement | null {
@@ -2113,9 +2072,73 @@ function findDoubaoAttachButton(): HTMLElement | null {
     .find(element => isPresentInLayout(element) && isDoubaoAttachButtonLabel(elementLabel(element))) ?? null;
 }
 
+// 选择器全落空时把真实 DOM 结构发到 /debug-log：输入框、actionbar 的 data-* 全在 server.log 里，
+// 不用开浏览器也能照着改选择器。
+async function buildDoubaoComposerSnapshot(reason: string): Promise<Record<string, unknown>> {
+  const editables = [...document.querySelectorAll<HTMLElement>("[contenteditable='true'],textarea")]
+    .filter(isVisible)
+    .map(element => element.outerHTML.slice(0, 400));
+  const placeholderAttrs = [...document.querySelectorAll<HTMLElement>("[data-placeholder]")]
+    .map(element => element.getAttribute("data-placeholder") ?? "");
+  const testids = [...new Set([...document.querySelectorAll<HTMLElement>("[data-testid]")]
+    .map(element => element.getAttribute("data-testid") ?? ""))].filter(Boolean);
+  const actionbarKeys = [...new Set([...document.querySelectorAll<HTMLElement>(
+    "[data-input-engine-actionbar-control-key],[data-input-engine-actionbar-render-entry-key]"
+  )].map(element =>
+    `${element.getAttribute("data-input-engine-actionbar-control-key") ??
+      element.getAttribute("data-input-engine-actionbar-render-entry-key")}=${elementLabel(element).slice(0, 16)}`
+  ))];
+  const buttons = [...document.querySelectorAll<HTMLElement>("button,[role='button']")]
+    .filter(isVisible)
+    .map(element => elementLabel(element).slice(0, 20))
+    .slice(0, 40);
+  return {
+    reason,
+    href: location.href,
+    title: document.title,
+    imageModeActive: isDoubaoImageModeActive(),
+    placeholderAttrs,
+    editables,
+    testids: testids.slice(0, 60),
+    actionbarKeys,
+    buttons,
+    bodyText: (document.body?.innerText ?? "").slice(0, 300)
+  };
+}
+
+async function probeDoubaoComposer(reason: string): Promise<void> {
+  try {
+    await debugLog("doubao_composer_probe", await buildDoubaoComposerSnapshot(reason));
+  } catch {
+    // 诊断失败不影响主流程报错
+  }
+}
+
+// 模型、比例这些控件改过 data-* 命名，找不到时把输入区那一圈的按钮连同 dataset 一起写进报错，
+// 只看事件日志就能补选择器，不用人工翻 DOM。
+function doubaoComposerRoot(): HTMLElement | null {
+  let node = document.querySelector<HTMLElement>("[data-placeholder]")?.parentElement ?? null;
+  for (let depth = 0; node && depth < 8; depth += 1) {
+    if (node.querySelector("button,[role='button']")) return node;
+    node = node.parentElement;
+  }
+  return null;
+}
+
+function describeDoubaoComposerControls(): string[] {
+  const root = doubaoComposerRoot();
+  if (!root) return ["（未找到输入区容器）"];
+  return [...root.querySelectorAll<HTMLElement>("button,[role='button']")]
+    .filter(isVisible)
+    .map(element => {
+      const data = Object.entries(element.dataset).map(([key, value]) => `${key}=${value}`).join(",");
+      return `${elementLabel(element).slice(0, 24)}${data ? `[${data}]` : ""}`;
+    })
+    .slice(0, 20);
+}
+
 // 认不出附件入口时把整行控件记进 trace，下次直接照着 key/文案补匹配规则。
-function describeDoubaoActionbarControls(): string[] {
-  const keyed = doubaoActionbarControls().map(element => {
+function describeDoubaoActionbarControls(): string[] {  const keyed = doubaoActionbarControls().map(element => {
     const key = DOUBAO_ACTIONBAR_KEY_ATTRS.map(attr => element.getAttribute(attr)).find(Boolean) ?? "";
     return `key=${key}:${elementLabel(element).slice(0, 24)}`;
   });
@@ -2888,6 +2911,45 @@ async function downloadGeminiFullSizeImage(image: HTMLImageElement): Promise<Blo
   return requestTrustedClickDownload(point, "Gemini full-size image download");
 }
 
+
+// 预览没打开 / 按钮认错时把图片周围那一圈记进日志：图片祖先链、祖先里的按钮、
+// 全页命中的下载图标及其坐标，据此判断是「点图片没开预览」还是「选择器抓到了页头图标」。
+async function probeDoubaoImagePreview(image: HTMLImageElement, reason: string): Promise<void> {
+  try {
+    const chain: string[] = [];
+    let node: HTMLElement | null = image;
+    for (let depth = 0; node && depth < 6; depth += 1) {
+      chain.push(`${node.tagName.toLowerCase()}.${(node.className || "").toString().slice(0, 40)}`);
+      const buttons = [...node.querySelectorAll<HTMLElement>("button,[role='button'],a")]
+        .filter(isVisible)
+        .slice(0, 6)
+        .map(element => `${elementLabel(element).slice(0, 12)}@${Math.round(element.getBoundingClientRect().x)},${Math.round(element.getBoundingClientRect().y)}`);
+      if (buttons.length) chain.push(`  btn:${buttons.join(" | ")}`);
+      node = node.parentElement;
+    }
+    const iconHits = [...document.querySelectorAll<HTMLElement>("button,[role='button'],a")]
+      .filter(isPresentInLayout)
+      .filter(hasDoubaoDownloadIcon)
+      .slice(0, 6)
+      .map(element => {
+        const rect = element.getBoundingClientRect();
+        return `${elementLabel(element).slice(0, 12)}@${Math.round(rect.x)},${Math.round(rect.y)}`;
+      });
+    await debugLog("doubaoImagePreviewProbe", {
+      reason,
+      href: location.href,
+      previewOpen: isDoubaoImagePreviewOpen(),
+      markerCount: document.querySelectorAll(DOUBAO_PREVIEW_MARKER_SELECTOR).length,
+      imageSrc: (image.currentSrc || image.src || "").slice(0, 120),
+      chain,
+      iconHits,
+      dialogs: [...document.querySelectorAll<HTMLElement>("[role='dialog']")].filter(isVisible).length
+    });
+  } catch {
+    // 诊断失败不影响主流程报错
+  }
+}
+
 async function downloadDoubaoImage(image: HTMLImageElement): Promise<Blob> {
   image.scrollIntoView({ block: "center", inline: "center" });
   image.click();
@@ -2897,7 +2959,11 @@ async function downloadDoubaoImage(image: HTMLImageElement): Promise<Blob> {
     previewOpen: isDoubaoImagePreviewOpen(),
     byIcon: saveButton ? hasDoubaoDownloadIcon(saveButton) : false
   });
-  if (!saveButton) throw new Error("Doubao's image preview save button was not found.");
+  if (!saveButton) {
+    await probeDoubaoImagePreview(image, "save_button_missing");
+    throw new Error("Doubao's image preview save button was not found.");
+  }
+  if (!isDoubaoImagePreviewOpen()) await probeDoubaoImagePreview(image, "preview_not_open");
 
   try {
     const point = elementCenterPoint(saveButton);
@@ -2954,8 +3020,7 @@ async function collectVideos(cards: HTMLElement[]): Promise<CollectedVideo[]> {
   for (const [index, card] of cards.entries()) {
     const { blob, acquisition } = isGemini
       ? { blob: await downloadGeminiVideo(card), acquisition: "gemini_video_download" as const }
-      // fallback_api 是整页共享的，认不出哪条对应哪张卡片，所以只有一条视频时才敢走无水印。
-      : await downloadDoubaoVideo(card, cards.length === 1);
+      : await downloadDoubaoVideo(card);
     // 从 Downloads 读回来的文件如果扩展名认不出来会是 application/octet-stream，
     // 直接用它会让 background 按图片规则存成 .png，所以非视频类型统一按 mp4 记。
     const contentType = blob.type.startsWith("video/") ? blob.type : "video/mp4";
@@ -3118,14 +3183,9 @@ async function fetchMediaThroughBackground(src: string): Promise<Blob | null> {
 // host 权限就能直接取，所以优先走直链，取不到才退回「页面自己下载 + chrome.downloads
 // 捕获」这条和图片、Gemini 一致的老路。
 //
-// 但直链和页面下载拿到的都是带台标的转码流，所以最先试的是无水印那条：拿接口响应里
-// 收集到的 fallback_api 换个 logo_type 再问一次，服务端会给同一条视频的干净转码流。
-async function downloadDoubaoVideo(card: HTMLElement, allowUnwatermarked: boolean): Promise<DownloadedVideo> {
-  // 先悬停量一次：<video> 上的原生宽高和时长是无水印那条路对号用的依据，
-  // 顺手也就拿到了退回直链下载要用的地址，省掉后面再悬停一遍。
+async function downloadDoubaoVideo(card: HTMLElement): Promise<DownloadedVideo> {
+  // 先悬停拿一条带签名的直链，省掉后面再悬停一遍。
   const source = await readDoubaoVideoSource(card);
-  const clean = allowUnwatermarked ? await fetchDoubaoUnwatermarkedVideo(source?.target ?? null) : null;
-  if (clean) return { blob: clean, acquisition: "doubao_video_unwatermarked" };
 
   // 直链是带签名的临时地址，页面里 fetch 会被 CORS 拦，但 background 有对应 host 权限，
   // 能直接取字节。这条路比「量坐标 → 可信点击 → 捕获 chrome.downloads」少了一堆会飘的
@@ -3137,10 +3197,8 @@ async function downloadDoubaoVideo(card: HTMLElement, allowUnwatermarked: boolea
   if (!hoverPoint) throw new Error("豆包视频卡片没有可悬停的屏幕坐标。");
   await sleep(200);
 
-  // 这条兜底路会真的点一次页面自己的下载按钮，得先把上面那个点击拦截关掉。
-  suppressDoubaoVideoClickIntercept = true;
   let blob: Blob;
-  try {
+  {
     blob = await requestHoverClickDownload(hoverPoint, async () => {
       // 到这里真实指针已经压在卡片上，悬停条才真的出现，坐标也只有这时候量才是准的。
       hoverDoubaoVideoCard(card);
@@ -3165,8 +3223,6 @@ async function downloadDoubaoVideo(card: HTMLElement, allowUnwatermarked: boolea
       });
       return point;
     }, "Doubao video download");
-  } finally {
-    suppressDoubaoVideoClickIntercept = false;
   }
 
   await debugLog("downloadDoubaoVideo succeeded", { size: blob.size, type: blob.type });
@@ -3174,458 +3230,8 @@ async function downloadDoubaoVideo(card: HTMLElement, allowUnwatermarked: boolea
   return { blob, acquisition: "doubao_video_download" };
 }
 
-// 无水印路径：先在 content 这一侧对号，再把选中的那一条 fallback_api 交给 background
-// 取字节（它有 host 权限，页面里请求会被 CORS 拦）。对不上号就返回 null，退回页面自己
-// 那条带台标的下载 —— 存错视频比带水印严重得多。
-//
-// 对号刻意留在这一侧：message_id 只有这边知道（background 收到的只是地址列表），而它是
-// 唯一可靠的钥匙。之前把整串候选连 target 一起丢给 background 判，message_id 那一层必然
-// 落空，只剩会随刷新轮换的 objectId 和常常量不到的宽高时长去猜，一页里有好几条视频时
-// 就直接判成对不上号、白白退回带水印的那条。
-async function fetchDoubaoUnwatermarkedVideo(target: DoubaoVideoTarget | null): Promise<Blob | null> {
-  // 视频卡片渲染出来时消息响应一般已经解析过了，这里再等一小会儿只是为了容忍时序抖动。
-  const ready = await waitUntilTruthy(() => doubaoFallbackApis.length > 0 ? true : null, 3_000);
-  if (!ready) {
-    await debugLog("doubaoUnwatermarkedVideoNoCandidate", {});
-    return null;
-  }
-
-  const matched = await matchDoubaoVideoWhileCollecting(target, 6_000);
-  if (!matched) {
-    await debugLog("doubaoUnwatermarkedVideoFailed", {
-      candidates: doubaoFallbackApis.length,
-      target,
-      resolved: doubaoResolvedVideos.map(describeResolvedVideo),
-      error: "no_match"
-    });
-    return null;
-  }
-
-  const response = await chrome.runtime.sendMessage({
-    type: "FETCH_DOUBAO_UNWATERMARKED_VIDEO",
-    fallbackApis: [matched.video.fallbackApi]
-  }) as {
-    ok?: boolean;
-    base64?: string;
-    contentType?: string;
-    host?: string;
-    path?: string;
-    width?: number;
-    height?: number;
-    bitrate?: number;
-    duration?: number;
-    error?: string;
-  } | undefined;
-
-  if (!response?.ok || !response.base64) {
-    await debugLog("doubaoUnwatermarkedVideoFailed", {
-      candidates: doubaoFallbackApis.length,
-      target,
-      matchReason: matched.reason,
-      error: response?.error ?? "no_response"
-    });
-    return null;
-  }
-
-  const contentType = response.contentType?.startsWith("video/") ? response.contentType : "video/mp4";
-  const blob = base64ToBlob(response.base64, contentType);
-  if (blob.size === 0) {
-    await debugLog("doubaoUnwatermarkedVideoEmpty", { host: response.host ?? null });
-    return null;
-  }
-  const detail = {
-    host: response.host ?? null,
-    path: response.path ?? null,
-    width: response.width ?? null,
-    height: response.height ?? null,
-    bitrate: response.bitrate ?? null,
-    duration: response.duration ?? null,
-    // background 那边只收到一条候选，它报的原因永远是 only_candidate；取证要看的是
-    // 这一侧真正靠什么对上的号（理想是 message_id）。
-    matchReason: matched.reason,
-    messageId: matched.video.messageId ?? "",
-    byteLength: blob.size
-  };
-  await debugLog("doubaoUnwatermarkedVideoFetched", detail);
-  if (activeJob) await traceJob(activeJob.id, "doubao_video_unwatermarked_used", detail);
-  return blob;
-}
-
-// 视频刚生成时候选是一条条到的，这条视频自己那条可能还在路上，所以对不上号先等新候选
-// 再试，别急着退回带水印的那条。候选没变多就不重复解（background 有缓存，但省掉往返）。
-async function matchDoubaoVideoWhileCollecting(
-  target: DoubaoVideoTarget | null,
-  timeoutMs: number
-): Promise<DoubaoVideoMatch<DoubaoResolvedVideo> | null> {
-  const deadline = Date.now() + timeoutMs;
-  let lastSeen = -1;
-  for (;;) {
-    if (doubaoFallbackApis.length !== lastSeen) {
-      lastSeen = doubaoFallbackApis.length;
-      const matched = matchResolvedVideo(await resolveDoubaoVideos(), target);
-      if (matched) return matched;
-    }
-    if (Date.now() >= deadline) return null;
-    await sleep(300);
-  }
-}
-
-// 候选进日志时的固定形状：对不上号时全靠这几个字段判断是「候选压根不是这条视频」
-// 还是「指纹没量到」，messageId 尤其关键 —— 它是唯一同源的钥匙。
-function describeResolvedVideo(video: DoubaoResolvedVideo): Record<string, unknown> {
-  return {
-    width: video.width,
-    height: video.height,
-    duration: video.duration,
-    objectId: video.objectId,
-    objectIds: video.objectIds ?? [],
-    messageId: video.messageId ?? ""
-  };
-}
-
-// 手动点卡片上那个下载按钮时，豆包并不会再去问一次「视频信息」接口 —— 它直接存播放用的
-// 那条带台标转码流，所以没有可以在请求发出前改写的东西（试过，一次都没触发）。这里改成在
-// 捕获阶段拦下这一次点击：只有当已经解好的候选里能按指纹（对象 id / 宽高 / 时长）对上这张
-// 卡片时才接手，自己取无水印字节并用 <a download> 存盘；对不上号就原样放行给豆包，
-// 宁可带水印也不能存错视频（之前照顺序猜，存下来的是历史里另一条视频）。
-//
-// 只对视频卡片生效，图片那条路完全不经过这里。
-// 存盘刻意不用 chrome.downloads：background 在跑任务时会捕获并删掉下载项。
-let suppressDoubaoVideoClickIntercept = false;
-
-document.addEventListener("click", event => {
-  // 我们自己发的可信点击（任务里的兜底下载）不能被自己拦下来。
-  if (suppressDoubaoVideoClickIntercept) return;
-  // 插件刚重载时旧的 content script 还挂在页面上，这时候拦下来只会让点击白掉。
-  if (!isExtensionContextAlive()) return;
-  if (!(event.target instanceof Element)) return;
-  const card = event.target.closest<HTMLElement>(DOUBAO_VIDEO_CARD_SELECTOR);
-  if (!card) {
-    // 预览大图是 body 级浮层，不在任何 block-video- 卡片里，上面这条按卡片找的够不到它。
-    handleDoubaoPreviewVideoDownload(event);
-    return;
-  }
-  // 预览浮层是 portal，取不到 data-message-id，但用户必是先点这张卡片才打开预览的。
-  // 把这次点开的卡片 message_id 记下来，供预览里点下载时兜底对号（见 handleDoubaoPreviewVideoDownload）。
-  rememberDoubaoPreviewMessageId(card);
-  const action = findDoubaoVideoDownloadAction(card);
-  if (!action || !(action.contains(event.target) || event.target.contains(action))) return;
-
-  // 决定要不要接手必须在这一个事件里同步做完，所以候选是页面早先就解好的。
-  const video = card.querySelector("video");
-  // 没悬停播放过就没有 <video>，量不到宽高时长；但卡片上的 message_id 一直都在，
-  // 单靠它也足够对号，所以这种情况仍然造一个只带 message_id 的目标。
-  const cardMessageId = doubaoCardMessageId(card);
-  const target = video
-    ? doubaoVideoTargetOf(video)
-    : cardMessageId ? { width: 0, height: 0, duration: 0, objectId: "", messageId: cardMessageId } : null;
-  const matched = matchResolvedVideo(doubaoResolvedVideos, target);
-  if (!matched) {
-    // 刷新页面后马上点下载会撞上一个空窗期：fallback_api 已经收到了，但 background 还在
-    // 逐条请求 video_info 解元信息（防抖 800ms + 并发 3 次网络往返）。这时候放行就白白
-    // 退回带水印的那条，所以先拦下来等解析完 —— 等不出结果再把点击补回去。
-    const pending = pendingDoubaoFallbackApis(target?.messageId ?? "");
-    if (pending.length > 0) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      void waitForDoubaoVideoThenSave(target, action, pending.length);
-      return;
-    }
-    // 上一轮日志只有候选指纹，看出「候选压根不是这条视频」之后就不够用了：
-    // 还要能区分是采集根本没收到这条视频的 fallback_api，还是收到了但解析失败。
-    void debugLog("doubaoManualVideoNoMatch", {
-      target,
-      videoSrc: (video?.currentSrc || video?.getAttribute("src") || "").slice(0, 160),
-      messageIds: doubaoMessageIdsOf(card),
-      collected: doubaoFallbackApis.map(url => ({
-        videoId: videoIdOf(url),
-        source: doubaoFallbackApiSources.get(url) ?? "",
-        messageId: doubaoFallbackApiMessageIds.get(url) ?? ""
-      })),
-      candidates: doubaoResolvedVideos.map(describeResolvedVideo),
-      diag: doubaoVideoDiag
-    });
-    return;
-  }
-  event.preventDefault();
-  event.stopImmediatePropagation();
-  void debugLog("doubaoManualVideoMatched", {
-    reason: matched.reason,
-    messageId: matched.video.messageId ?? "",
-    width: matched.video.width,
-    height: matched.video.height,
-    duration: matched.video.duration
-  });
-  void saveDoubaoUnwatermarkedVideo(matched, action);
-}, true);
-
-// 预览大图浮层是 body 级 portal，不在任何 block-video- 卡片里，上面那条按卡片找的拦截
-// 够不到它 —— 从预览里点下载一直存的是带台标的播放流。这里把同一套「认下载按钮 + 按
-// objectId 对号 + 取无水印字节」的逻辑接到预览浮层上。
-//
-// 图片预览天然不受影响：它没有 <video>，findDoubaoPreviewVideo 返回 null 就原样放行，
-// 图片本来就走主世界 URL 钩子，存下来的已经是无水印原图。
-//
-// 打开当前预览时点的那张视频卡片的 message_id。预览浮层是 portal 取不到自己的 id，
-// 而它必由点某张 block-video- 卡片打开，所以「最近点的视频卡片」就是浮层里这条。
-let doubaoPreviewMessageId = "";
-
-function rememberDoubaoPreviewMessageId(card: HTMLElement): void {
-  const messageId = doubaoCardMessageId(card);
-  if (messageId) doubaoPreviewMessageId = messageId;
-}
-
-function handleDoubaoPreviewVideoDownload(event: Event): void {
-  if (!(event.target instanceof Element)) return;
-  // 先确认这是「视频预览」：浮层里可见、且不在聊天区卡片内的 <video> 就是当前预览这条。
-  const video = findDoubaoPreviewVideo();
-  if (!video) return;
-  const action = findDoubaoPreviewVideoDownloadAction(event.target);
-  if (!action) {
-    // 视频预览开着，但点击点向上没认出下载按钮：可能点的是别处（关闭/进度条/空白），
-    // 也可能预览的下载图标又换了 path。节流记一次点击链路特征，方便对着线上 DOM 补识别器。
-    maybeLogDoubaoPreviewActionMiss(event.target);
-    return;
-  }
-  // 预览浮层的 <video> 播的是第三档转码，objectId 采集里根本没有；浮层又取不到 message_id，
-  // 于是宽高/时长常常在好几条候选间分不开 —— 单靠浮层自身的指纹必然 no_match（线上实测）。
-  // 用打开这次预览时点的那张卡片的 message_id 兜底：它和候选侧的 message_id 同源，最可靠。
-  const target = doubaoVideoTargetOf(video);
-  if (!target.messageId && doubaoPreviewMessageId) target.messageId = doubaoPreviewMessageId;
-  const matched = matchResolvedVideo(doubaoResolvedVideos, target);
-  if (!matched) {
-    // 刷新后立刻开预览点下载会撞上空窗：fallback_api 收到了但 background 还没解出元信息。
-    // 有没解析完的候选就先拦住等；否则记诊断放行 —— 对不上号宁可带水印也不能存错。
-    const pendingCount = doubaoFallbackApis.filter(url =>
-      !doubaoResolvedVideos.some(resolved => resolved.fallbackApi === url)).length;
-    if (pendingCount > 0) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      void waitForDoubaoVideoThenSave(target, action, pendingCount);
-      return;
-    }
-    void debugLog("doubaoPreviewVideoNoMatch", {
-      target,
-      rememberedMessageId: doubaoPreviewMessageId,
-      videoSrc: (video.currentSrc || video.getAttribute("src") || "").slice(0, 160),
-      candidates: doubaoResolvedVideos.map(describeResolvedVideo),
-      diag: doubaoVideoDiag
-    });
-    return;
-  }
-  event.preventDefault();
-  event.stopImmediatePropagation();
-  void debugLog("doubaoManualVideoMatched", {
-    from: "preview",
-    reason: matched.reason,
-    messageId: matched.video.messageId ?? "",
-    width: matched.video.width,
-    height: matched.video.height,
-    duration: matched.video.duration
-  });
-  void saveDoubaoUnwatermarkedVideo(matched, action);
-}
-
-// 从点击点向上找最近的下载按钮：预览浮层的按钮和卡片悬停条共用同一批识别器（视频下载
-// 图标 path / 图片预览下载图标 / download·保存 文案）。只向上找有限几层，避免
-// isDoubaoDownloadControl 把某个 outerHTML 里正好带 download 字样的大容器也算进来。
-function findDoubaoPreviewVideoDownloadAction(target: Element): HTMLElement | null {
-  let node: Element | null = target;
-  for (let depth = 0; node instanceof HTMLElement && depth < 6; depth += 1) {
-    if (hasDoubaoVideoDownloadIcon(node) || hasDoubaoDownloadIcon(node) || isDoubaoDownloadControl(node)) {
-      return node.closest<HTMLElement>("button,[role='button']") ?? node;
-    }
-    node = node.parentElement;
-  }
-  return null;
-}
-
-// 预览浮层里可见、且不在聊天区 block-video- 卡片内的 <video>。聊天区悬停残留的 <video>
-// 都在卡片内，会被排除；取面积最大的那个，预览大图就是页面上最大的一块视频。
-function findDoubaoPreviewVideo(): HTMLVideoElement | null {
-  const videos = [...document.querySelectorAll("video")].filter(video =>
-    isPresentInLayout(video) && !video.closest(DOUBAO_VIDEO_CARD_SELECTOR));
-  if (videos.length === 0) return null;
-  return videos.reduce((best, video) => (videoRectArea(video) > videoRectArea(best) ? video : best));
-}
-
-function videoRectArea(video: HTMLVideoElement): number {
-  const rect = video.getBoundingClientRect();
-  return rect.width * rect.height;
-}
-
-// 预览下载按钮没认出来时的取证：把点击点向上几层里带 svg 的元素记下来（tag / class /
-// 图标 path），去重后最多记几条，够对着线上 DOM 把识别器补上。和 describeDoubaoVideoCard
-// 一个思路 —— 图标 path 每次发版都可能换，看不到实时 DOM 时靠这条日志跟。
-const doubaoPreviewActionMissLogged = new Set<string>();
-function maybeLogDoubaoPreviewActionMiss(target: Element): void {
-  const chain: string[] = [];
-  let node: Element | null = target;
-  for (let depth = 0; node instanceof HTMLElement && depth < 6; depth += 1) {
-    if (node.querySelector("svg")) {
-      const paths = [...node.querySelectorAll("svg path")]
-        .slice(0, 4)
-        .map(path => (path.getAttribute("d") ?? "").slice(0, 24));
-      chain.push(`${node.tagName.toLowerCase()}|${elementClassName(node).slice(0, 40)}|${paths.join(",")}`);
-    }
-    node = node.parentElement;
-  }
-  if (chain.length === 0) return;
-  const key = chain.join(" / ");
-  if (doubaoPreviewActionMissLogged.has(key) || doubaoPreviewActionMissLogged.size >= 8) return;
-  doubaoPreviewActionMissLogged.add(key);
-  void debugLog("doubaoPreviewVideoActionMiss", { chain });
-}
-
-// 已经采集到、但 background 还没解出元信息的候选。卡片上没有 message_id 时一律不拦：
-// 分不清那些待解析的候选是不是这条视频，拦了反而可能存错。
-function pendingDoubaoFallbackApis(messageId: string): string[] {
-  if (!messageId) return [];
-  return doubaoFallbackApis.filter(url =>
-    doubaoFallbackApiMessageIds.get(url) === messageId &&
-    !doubaoResolvedVideos.some(video => video.fallbackApi === url));
-}
-
-// 同一条消息正在等的时候再点，只提示，不重复发起。
-const doubaoVideoWaiting = new Set<string>();
-
-async function waitForDoubaoVideoThenSave(
-  target: DoubaoVideoTarget | null,
-  action: HTMLElement,
-  pendingCount: number
-): Promise<void> {
-  const messageId = target?.messageId ?? "";
-  if (doubaoVideoWaiting.has(messageId)) {
-    showDoubaoNotice("正在取无水印视频，请稍候…", 1_600);
-    return;
-  }
-  doubaoVideoWaiting.add(messageId);
-  showDoubaoNotice("正在取无水印视频…", 0);
-  try {
-    await resolveDoubaoVideos();
-    const matched = matchResolvedVideo(doubaoResolvedVideos, target);
-    await debugLog("doubaoManualVideoWaited", {
-      messageId,
-      pendingCount,
-      reason: matched?.reason ?? "",
-      resolved: doubaoResolvedVideos.length
-    });
-    if (!matched) {
-      showDoubaoNotice("没认出这条视频，已按豆包原样下载（带水印）");
-      replayDoubaoDownloadClick(action);
-      return;
-    }
-    await saveDoubaoUnwatermarkedVideo(matched, action);
-  } catch {
-    // 极罕见：走到这儿说明存盘过程本身出错了。不补点击 —— 那一步可能已经存下无水印的了，
-    // 再放行会多出一个带水印的文件；提示一下让用户自己决定要不要再点。
-    showDoubaoNotice("取无水印出错，可以再点一次下载");
-  } finally {
-    doubaoVideoWaiting.delete(messageId);
-  }
-}
-
-// 右下角的一行提示。豆包页面自己的 CSS 会命中裸标签选择器，样式全部写成 inline 的。
-// holdMs 传 0 表示常驻，直到下一次调用把它换掉。
-let doubaoNoticeElement: HTMLDivElement | null = null;
-let doubaoNoticeTimer = 0;
-
-function showDoubaoNotice(text: string, holdMs = 2_400): void {
-  window.clearTimeout(doubaoNoticeTimer);
-  if (!doubaoNoticeElement?.isConnected) {
-    const element = document.createElement("div");
-    element.style.cssText = [
-      "position:fixed", "right:20px", "bottom:20px", "z-index:2147483647",
-      "max-width:280px", "padding:10px 14px", "border-radius:10px",
-      "background:rgba(24,24,27,.92)", "color:#fff",
-      "font:13px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif",
-      "box-shadow:0 6px 24px rgba(0,0,0,.24)", "pointer-events:none"
-    ].join(";");
-    (document.body ?? document.documentElement).append(element);
-    doubaoNoticeElement = element;
-  }
-  doubaoNoticeElement.textContent = text;
-  // holdMs 传 0 是「等结果出来再换掉」，但仍留个兜底上限：中间万一抛了异常，
-  // 提示不能一直挂在页面上。
-  doubaoNoticeTimer = window.setTimeout(() => {
-    doubaoNoticeElement?.remove();
-    doubaoNoticeElement = null;
-  }, holdMs > 0 ? holdMs : 30_000);
-}
-
-// 拦下点击之后由我们负责把文件存下来。取字节失败就把点击补回去，让豆包按它自己那条路存，
-// 免得用户点了一下什么都没发生。
-async function saveDoubaoUnwatermarkedVideo(
-  matched: DoubaoVideoMatch<DoubaoResolvedVideo>,
-  action: HTMLElement
-): Promise<void> {
-  // 一条视频十几二十兆，取字节要几秒，这段时间页面上什么都不会动，必须有反馈。
-  showDoubaoNotice("正在取无水印视频…", 0);
-  const response = await chrome.runtime.sendMessage({
-    type: "FETCH_DOUBAO_UNWATERMARKED_VIDEO",
-    fallbackApis: [matched.video.fallbackApi]
-  }).catch(() => undefined) as
-    { ok?: boolean; base64?: string; contentType?: string; host?: string; path?: string; error?: string }
-    | undefined;
-
-  if (!response?.ok || !response.base64) {
-    await debugLog("doubaoManualVideoFailed", { error: response?.error ?? "no_response" });
-    showDoubaoNotice("取无水印失败，已按豆包原样下载（带水印）");
-    replayDoubaoDownloadClick(action);
-    return;
-  }
-  const contentType = response.contentType?.startsWith("video/") ? response.contentType : "video/mp4";
-  const blob = base64ToBlob(response.base64, contentType);
-  if (blob.size === 0) {
-    await debugLog("doubaoManualVideoFailed", { error: "empty_blob" });
-    showDoubaoNotice("取无水印失败，已按豆包原样下载（带水印）");
-    replayDoubaoDownloadClick(action);
-    return;
-  }
-  saveBlobAsFile(blob, `doubao-video-${fileTimestamp()}.mp4`);
-  showDoubaoNotice(`已保存无水印视频 · ${(blob.size / 1_048_576).toFixed(1)}MB`);
-  await debugLog("doubaoManualVideoSaved", {
-    host: response.host ?? null,
-    path: response.path ?? null,
-    matchReason: matched.reason,
-    byteLength: blob.size
-  });
-}
-
-function replayDoubaoDownloadClick(action: HTMLElement): void {
-  suppressDoubaoVideoClickIntercept = true;
-  try {
-    action.click();
-  } finally {
-    suppressDoubaoVideoClickIntercept = false;
-  }
-}
-
-function saveBlobAsFile(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.style.display = "none";
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  // Chrome 要把 blob 读完才落盘，立刻 revoke 会存出空文件。
-  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
-
-function fileTimestamp(): string {
-  const now = new Date();
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  const date = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
-  return `${date}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-}
-
-type DoubaoVideoSource = { src: string; target: DoubaoVideoTarget };
-
-// 悬停后 xgplayer 会把 <video> 挂上来：地址是带签名的临时直链，元素上的原生宽高和时长
-// 就是这条视频的指纹，无水印候选靠它们对号。
-async function readDoubaoVideoSource(card: HTMLElement): Promise<DoubaoVideoSource | null> {
+// 悬停后 xgplayer 会把 <video> 挂上来，地址是带签名的临时直链，background 拿它取字节。
+async function readDoubaoVideoSource(card: HTMLElement): Promise<{ src: string } | null> {
   const video = await waitUntilTruthy(() => {
     // <video> 只在悬停时才挂上来，每轮都补一次合成悬停。
     hoverDoubaoVideoCard(card);
@@ -3637,87 +3243,12 @@ async function readDoubaoVideoSource(card: HTMLElement): Promise<DoubaoVideoSour
     await debugLog("doubaoVideoSource", { found: false });
     return null;
   }
-  // 宽高和时长要等 metadata 到位才有值。页面这个 <video> 由 xgplayer 管着，不播的时候
-  // 常常一直停在 readyState 0（上一轮就是这样：宽高时长全是 0，间接指纹整条废掉）。
-  await waitUntilTruthy(() => video.videoWidth > 0 && Number.isFinite(video.duration) ? true : null, 3_000);
   const src = video.currentSrc || video.getAttribute("src") || "";
-  const target = doubaoVideoTargetOf(video);
-  // 页面那个元素量不到就另开一个离屏元素读同一条直链 —— 不碰它自己（对它 load() 会打断
-  // 播放器）。时长是 message_id 之外最靠得住的指纹，objectId 每次刷新还会轮换。
-  if (!(target.width > 0) || !(target.duration > 0)) {
-    const probed = await probeVideoMetadata(src, 6_000);
-    await debugLog("doubaoVideoMetadataProbed", { ...probed, probed: Boolean(probed) });
-    if (probed) {
-      target.width = target.width || probed.width;
-      target.height = target.height || probed.height;
-      target.duration = target.duration || probed.duration;
-    }
-  }
-  const source = { src, target };
-  await debugLog("doubaoVideoSource", { found: true, ...describeMediaUrl(source.src), ...source.target });
-  return source;
+  await debugLog("doubaoVideoSource", { found: true, ...describeMediaUrl(src) });
+  return { src };
 }
 
-// 离屏读一条视频直链的原生宽高和时长。preload=metadata 只会取文件头（Range 请求），
-// 拿到就立刻断开，不留下在后台继续缓冲的元素。不设 crossOrigin：媒体元素加载跨域视频
-// 不需要 CORS，宽高和时长照样读得到（只有往 canvas 上画才会被拦）。
-async function probeVideoMetadata(
-  src: string,
-  timeoutMs: number
-): Promise<{ width: number; height: number; duration: number } | null> {
-  if (!src.startsWith("http")) return null;
-  const probe = document.createElement("video");
-  probe.preload = "metadata";
-  probe.muted = true;
-  probe.src = src;
-  try {
-    const ready = await waitUntilTruthy(
-      () => probe.videoWidth > 0 && Number.isFinite(probe.duration) && probe.duration > 0 ? true : null,
-      timeoutMs);
-    if (!ready) return null;
-    return { width: probe.videoWidth, height: probe.videoHeight, duration: probe.duration };
-  } finally {
-    probe.removeAttribute("src");
-    probe.load();
-  }
-}
-
-function doubaoVideoTargetOf(video: HTMLVideoElement): DoubaoVideoTarget {
-  return {
-    width: video.videoWidth,
-    height: video.videoHeight,
-    duration: Number.isFinite(video.duration) ? video.duration : 0,
-    objectId: videoObjectIdOf(video.currentSrc || video.getAttribute("src") || ""),
-    messageId: doubaoCardMessageId(video)
-  };
-}
-
-// 卡片祖先上挂着 data-message-id，和接口响应里 fallback_api 所属的 message_id 同源。
-function doubaoCardMessageId(node: Element): string {
-  const holder = node.closest<HTMLElement>("[data-message-id],[data-msg-id]");
-  if (!holder) return "";
-  const value = holder.getAttribute("data-message-id") ?? holder.getAttribute("data-msg-id") ?? "";
-  return value.trim();
-}
-
-// 参考实现是按 message_id 把 fallback_api 归到具体消息上的。如果 DOM 上也挂着同一个 id，
-// 那它比宽高/时长这些间接指纹可靠得多 —— 先探一探卡片祖先上到底有没有这种属性。
-function doubaoMessageIdsOf(card: HTMLElement): string[] {
-  const found: string[] = [];
-  let node: HTMLElement | null = card;
-  for (let depth = 0; node && depth < 12; depth += 1) {
-    for (const attribute of node.attributes) {
-      if (!/mess?age|msg/i.test(attribute.name)) continue;
-      const value = attribute.value.trim();
-      if (!value || value.length > 40 || found.includes(`${attribute.name}=${value}`)) continue;
-      found.push(`${attribute.name}=${value}`);
-    }
-    node = node.parentElement;
-  }
-  return found.slice(0, 8);
-}
-
-async function fetchDoubaoVideoBySource(source: DoubaoVideoSource): Promise<Blob | null> {
+async function fetchDoubaoVideoBySource(source: { src: string }): Promise<Blob | null> {
   const described = describeMediaUrl(source.src);
   const response = await chrome.runtime.sendMessage({ type: "FETCH_MEDIA", url: source.src }) as
     { ok?: boolean; contentType?: string; base64?: string; error?: string } | undefined;

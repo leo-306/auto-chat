@@ -9,8 +9,9 @@ import {
 } from "../src/doubaoModel.js";
 
 const OPTION_TEXTS = [
-  "Seedream 5.0 Pro\n升级\n专业出图・4 倍消耗",
-  "Seedream 5.0 Lite\n进阶效果・3 倍消耗",
+  "Seedream 5.5\n旗舰生图",
+  "Seedream 5.0 Pro\n专业出图",
+  "Seedream 5.0 Flash\n专业快速",
   "Seedream 4.5\n日常生成",
   "Seedream 4.0\n基础生图"
 ];
@@ -27,8 +28,8 @@ describe("readDoubaoModel", () => {
 
 describe("下拉项与触发按钮文本解析", () => {
   it("取下拉项第一行作为模型名", () => {
-    expect(doubaoModelOptionName(OPTION_TEXTS[0])).toBe("Seedream 5.0 Pro");
-    expect(doubaoModelOptionName(OPTION_TEXTS[2])).toBe("Seedream 4.5");
+    expect(doubaoModelOptionName(OPTION_TEXTS[0])).toBe("Seedream 5.5");
+    expect(doubaoModelOptionName(OPTION_TEXTS[3])).toBe("Seedream 4.5");
     expect(doubaoModelOptionName("")).toBe("");
   });
 
@@ -47,13 +48,14 @@ describe("matchDoubaoModelOption", () => {
   });
 
   it("忽略大小写和多余空白", () => {
-    expect(matchDoubaoModelOption(OPTION_TEXTS, "  seedream 5.0 LITE ")).toEqual({ index: 1 });
+    expect(matchDoubaoModelOption(OPTION_TEXTS, "  seedream 5.0 FLASH ")).toEqual({ index: 2 });
   });
 
   it("支持唯一简写", () => {
-    expect(matchDoubaoModelOption(OPTION_TEXTS, "4.5")).toEqual({ index: 2 });
-    expect(matchDoubaoModelOption(OPTION_TEXTS, "Pro")).toEqual({ index: 0 });
-    expect(matchDoubaoModelOption(OPTION_TEXTS, "Lite")).toEqual({ index: 1 });
+    expect(matchDoubaoModelOption(OPTION_TEXTS, "5.5")).toEqual({ index: 0 });
+    expect(matchDoubaoModelOption(OPTION_TEXTS, "4.5")).toEqual({ index: 3 });
+    expect(matchDoubaoModelOption(OPTION_TEXTS, "Pro")).toEqual({ index: 1 });
+    expect(matchDoubaoModelOption(OPTION_TEXTS, "Flash")).toEqual({ index: 2 });
   });
 
   it("找不到时给出可选项", () => {

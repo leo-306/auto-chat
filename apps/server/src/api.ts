@@ -15,12 +15,16 @@ import { DuplicateJobError, InvalidParentJobError, JobNotQueuedError, JobStore }
 import { publicDir, readPackageVersion } from "./paths.js";
 import { canRemoveGeminiImageWatermark, removeGeminiImageWatermark } from "./watermark.js";
 import fs from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { ZodError } from "zod";
 import { EventHub } from "./events.js";
 
-const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+const execFileAsync = promisify(execFile);
+
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif"]);
 // 豆包视频那条路走的也是「页面自己下载 + 读回 Downloads 里的文件」，
 // 所以这里必须同时放行视频扩展名，否则读回时会被当成非法路径。
 const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov"]);
@@ -298,9 +302,12 @@ export async function buildServer(
     }
     try {
       const buffer = await fs.promises.readFile(target);
-      const contentType = contentTypeForAsset(target) ?? "application/octet-stream";
+      const ext = path.extname(target).toLowerCase();
+      // 豆包在 macOS 上会直接存一份 HEIC：预览和下游消费方都不认，读回时就地转 PNG。
+      const converted = ext === ".heic" || ext === ".heif" ? await heicToPng(buffer) : null;
+      const contentType = converted ? "image/png" : contentTypeForAsset(target) ?? "application/octet-stream";
       await fs.promises.unlink(target).catch(() => {});
-      return { contentType, base64: buffer.toString("base64") };
+      return { contentType, base64: (converted ?? buffer).toString("base64") };
     } catch (error) {
       return reply.code(404).send({ error: String(error) });
     }
@@ -394,6 +401,25 @@ export async function buildServer(
   return app;
 }
 
+
+// macOS 自带 sips 能解 HEIC；先按 ISO-BMFF 的 ftyp brand 认一下，别把扩展名骗人的 jpeg 也送进去。
+async function heicToPng(buffer: Buffer): Promise<Buffer | null> {
+  if (buffer.length < 12 || buffer.toString("ascii", 4, 8) !== "ftyp") return null;
+  if (!/^hei|^mif1|^msf1/.test(buffer.toString("ascii", 8, 12))) return null;
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "auto-chat-heic-"));
+  try {
+    const input = path.join(tmpDir, "in.heic");
+    const output = path.join(tmpDir, "out.png");
+    await fs.promises.writeFile(input, buffer);
+    await execFileAsync("/usr/bin/sips", ["-s", "format", "png", input, "--out", output]);
+    return await fs.promises.readFile(output);
+  } catch {
+    return null;
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 export function isReadableLocalDownload(target: string): boolean {
   if (!target) return false;
   const downloadsDir = path.join(os.homedir(), "Downloads");
@@ -410,6 +436,8 @@ function contentTypeForAsset(file: string): string | null {
   if (ext === ".png") return "image/png";
   if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
   if (ext === ".webp") return "image/webp";
+  if (ext === ".heic") return "image/heic";
+  if (ext === ".heif") return "image/heif";
   if (ext === ".svg") return "image/svg+xml; charset=utf-8";
   if (ext === ".mp4") return "video/mp4";
   if (ext === ".webm") return "video/webm";

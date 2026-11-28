@@ -1,9 +1,11 @@
 // 豆包图片生成模式的模型选择器（actionbar 上的「模型」下拉）。
 // 这里只放纯逻辑，方便脱离 DOM 做单测；真正的点击在 content.ts 里。
 
+// 只用于文档和单测的参考清单；实际选择走下拉文本匹配，页面新增模型不必改这里。
 export const DOUBAO_IMAGE_MODELS = [
+  "Seedream 5.5",
   "Seedream 5.0 Pro",
-  "Seedream 5.0 Lite",
+  "Seedream 5.0 Flash",
   "Seedream 4.5",
   "Seedream 4.0"
 ] as const;
@@ -20,7 +22,7 @@ function normalize(value: string): string {
 }
 
 // 下拉项的文本是「模型名 + 角标 + 描述」多行结构，例如：
-// "Seedream 5.0 Pro\n升级\n专业出图・4 倍消耗"，第一行才是模型名。
+// "Seedream 5.0 Pro\n专业出图"，第一行才是模型名。
 export function doubaoModelOptionName(optionText: string): string {
   return optionText.split("\n")[0]?.trim() ?? "";
 }

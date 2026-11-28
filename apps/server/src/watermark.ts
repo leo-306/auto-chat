@@ -1,6 +1,5 @@
-// Gemini 的星芒 logo 是烧进像素里的，跟豆包那条「把 URL 里的 tplv 模板换成
-// image_raw 就拿到无水印原图」的路子（见 apps/extension/src/doubaoWatermark.ts）
-// 完全不是一回事，只能真做检测 + 逆 alpha 混合。算法整包用
+// Gemini 的星芒 logo 是烧进像素里的，只能真做检测 + 逆 alpha 混合
+// （豆包那条改 CDN 模板的取原图路子已经整包删掉，不要再按那套思路找回来）。算法整包用
 // @pilio/gemini-watermark-remover（MIT），这里只负责三件事：喂给它编解码器、
 // 判断该不该动这张图、以及守住「失败就原样保存」的底线。
 //
