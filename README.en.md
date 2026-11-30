@@ -288,10 +288,12 @@ Both GPT and Gemini support `sourceImages`. For Gemini, the extension pastes ima
 
 ### Persistent tabs and follow-up conversations
 
-By default the extension closes the tab when a job finishes. To continue in the same conversation thread:
+The extension closes the tab when a job finishes — follow-up jobs included. To continue in the same conversation thread:
 
 1. Set `persistTab: true` on the parent job — the tab stays open after completion.
 2. Set `parentJobId` on the follow-up job — the extension reuses the parent's open tab. If the tab is gone it falls back to the parent's recorded `conversationUrl`.
+
+A follow-up job has to set `persistTab: true` itself to keep its tab, and `metadata.closeTab: true` overrides that opt-in to force the tab closed.
 
 ```json
 {

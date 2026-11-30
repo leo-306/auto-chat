@@ -8,6 +8,7 @@ import {
   shouldRetryOpenedGptImageConversation
 } from "./homeRedirectRecovery.js";
 import type { EmptyAssistantRecoveryMode } from "./recovery.js";
+import { shouldKeepTab } from "./tabLifecycle.js";
 import type {
   ContentScriptPingMessage,
   DebugInspectMessage,
@@ -864,11 +865,9 @@ async function handleProgress(message: JobProgressMessage, tabId?: number): Prom
         videoCount: message.videos?.length ?? 0
       });
       workers.delete(tabId);
-      // A final follow-up job may retain parentJobId to reuse the same tab.
-      // metadata.closeTab is the explicit opt-in for closing that shared tab;
-      // independent jobs keep the existing persistTab=false behavior.
-      const closeTabRequested = job.metadata.closeTab === true;
-      if (closeTabRequested || (!job.persistTab && !job.parentJobId)) {
+      // 默认关闭标签页（续对话任务也一样），只有显式 persistTab=true 才保留，
+      // metadata.closeTab=true 可以覆盖它强制关闭。
+      if (!shouldKeepTab(job)) {
         try {
           await chrome.tabs.remove(tabId);
         } catch {

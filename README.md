@@ -323,10 +323,12 @@ GPT 和 Gemini 都支持 `sourceImages`。Gemini 不走文件选择器，插件�
 
 ### 持久化标签页与续对话
 
-任务完成后默认关闭标签页。如果你需要在同一对话线程追加发送，可以：
+任务完成后默认关闭标签页（续对话任务也一样）。如果你需要在同一对话线程追加发送，可以：
 
 1. 创建父任务时设置 `persistTab: true`，完成后标签页保留。
 2. 续对话任务指定 `parentJobId`，插件优先复用父任务的已有标签页；若标签页已关闭则回退用父任务的 `conversationUrl` 打开。
+
+要保留标签页，续对话任务也要自己带 `persistTab: true`；`metadata.closeTab: true` 则可以覆盖 `persistTab`，强制在任务完成后关闭标签页。
 
 ```json
 {
