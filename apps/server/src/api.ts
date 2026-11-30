@@ -203,9 +203,13 @@ export async function buildServer(
   app.post("/jobs/:id/artifacts", async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = ArtifactSchema.parse(request.body);
+    // 豆包 Seedream 5.5 的原图是 HEIC，Chrome 既显示不了也下载不动，
+    // 插件可能直接把签名 URL 的原始字节传上来；这里和 /local-downloads/read
+    // 走同一个转换，免得 outputs/ 里出现下游读不出来的 HEIC 文件。
+    const normalized = await normalizeHeicArtifact(store, id, body);
     // 去水印放在落盘之前：这样 outputs/、outputDir 副本、以及后面所有读文件的人
     // 拿到的都是同一份干净图，store.saveArtifact 一行都不用改。
-    const artifact = await stripGeminiWatermark(id, body);
+    const artifact = await stripGeminiWatermark(id, normalized);
     try {
       return store.saveArtifact(id, artifact);
     } catch (error) {
@@ -303,11 +307,18 @@ export async function buildServer(
     try {
       const buffer = await fs.promises.readFile(target);
       const ext = path.extname(target).toLowerCase();
-      // 豆包在 macOS 上会直接存一份 HEIC：预览和下游消费方都不认，读回时就地转 PNG。
-      const converted = ext === ".heic" || ext === ".heif" ? await heicToPng(buffer) : null;
-      const contentType = converted ? "image/png" : contentTypeForAsset(target) ?? "application/octet-stream";
+      // 豆包在 macOS 上会直接存一份 HEIC：预览和下游消费方都不认，读回时就地转掉。
+      // 用哪个格式跟产物落盘保持一致（doubaoOutputFormat）。
+      const format = store.getConfig().doubaoOutputFormat;
+      const converted = ext === ".heic" || ext === ".heif" ? await convertHeic(buffer, format) : null;
+      const contentType = converted
+        ? format === "png" ? "image/png" : "image/jpeg"
+        : contentTypeForAsset(target) ?? "application/octet-stream";
       await fs.promises.unlink(target).catch(() => {});
-      return { contentType, base64: (converted ?? buffer).toString("base64") };
+      const payload = (converted ?? buffer).toString("base64");
+      // 读回的是 HEIC 但没转成功：调用方拿到的还是 HEIC 字节，扩展名会由它自己定，
+      // 这里把真实类型说清楚，别再冒充 png。
+      return { contentType, base64: payload };
     } catch (error) {
       return reply.code(404).send({ error: String(error) });
     }
@@ -403,21 +414,76 @@ export async function buildServer(
 
 
 // macOS 自带 sips 能解 HEIC；先按 ISO-BMFF 的 ftyp brand 认一下，别把扩展名骗人的 jpeg 也送进去。
-async function heicToPng(buffer: Buffer): Promise<Buffer | null> {
-  if (buffer.length < 12 || buffer.toString("ascii", 4, 8) !== "ftyp") return null;
-  if (!/^hei|^mif1|^msf1/.test(buffer.toString("ascii", 8, 12))) return null;
+export function looksLikeHeic(buffer: Buffer): boolean {
+  if (buffer.length < 12 || buffer.toString("ascii", 4, 8) !== "ftyp") return false;
+  return /^hei|^mif1|^msf1/.test(buffer.toString("ascii", 8, 12));
+}
+
+export type HeicTargetFormat = "png" | "jpeg";
+
+// sips 只在 macOS 上有；转不了就返回 null，由调用方决定怎么退化，
+// 绝不能悄悄把 HEIC 字节塞进 .png 里。
+async function convertHeic(buffer: Buffer, format: HeicTargetFormat): Promise<Buffer | null> {
+  if (!looksLikeHeic(buffer)) return null;
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "auto-chat-heic-"));
   try {
     const input = path.join(tmpDir, "in.heic");
-    const output = path.join(tmpDir, "out.png");
+    const outputName = format === "png" ? "out.png" : "out.jpg";
+    const output = path.join(tmpDir, outputName);
     await fs.promises.writeFile(input, buffer);
-    await execFileAsync("/usr/bin/sips", ["-s", "format", "png", input, "--out", output]);
+    await execFileAsync("/usr/bin/sips", [
+      "-s", "format", format === "png" ? "png" : "jpeg",
+      // JPEG 给高一点的画质档位，肉眼与原图基本无差。
+      ...(format === "png" ? [] : ["-s", "formatOptions", "92"]),
+      input,
+      "--out",
+      output
+    ]);
     return await fs.promises.readFile(output);
   } catch {
     return null;
   } finally {
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   }
+}
+
+function heicTargetName(filename: string, format: HeicTargetFormat): string {
+  const suffix = format === "png" ? ".png" : ".jpg";
+  return /\.(heic|heif)$/i.test(filename)
+    ? filename.replace(/\.(heic|heif)$/i, suffix)
+    : `${filename}${suffix}`;
+}
+
+// 产物落盘前把 HEIC 换成 png/jpeg，文件名后缀一起改：
+// 否则会留下「output-01.png 里装着 HEIC」这种下游读不出来的文件。
+// 转换失败（非 macOS / 文件异常）就原样落盘并记事件，至少不丢产物。
+async function normalizeHeicArtifact(
+  store: JobStore,
+  jobId: string,
+  artifact: ArtifactRequest
+): Promise<ArtifactRequest> {
+  if (artifact.kind === "text_output") return artifact;
+  const buffer = Buffer.from(artifact.dataBase64, "base64");
+  if (!looksLikeHeic(buffer)) return artifact;
+  const format = store.getConfig().doubaoOutputFormat;
+  const converted = await convertHeic(buffer, format);
+  if (!converted) {
+    try {
+      store.appendEvent(jobId, {
+        type: "heic_conversion_failed",
+        payload: { filename: artifact.filename, byteLength: buffer.byteLength, format }
+      });
+    } catch {
+      // job 不存在时这里会抛，留给 saveArtifact 报原来的 404。
+    }
+    return artifact;
+  }
+  return {
+    ...artifact,
+    filename: heicTargetName(artifact.filename, format),
+    contentType: format === "png" ? "image/png" : "image/jpeg",
+    dataBase64: converted.toString("base64")
+  };
 }
 
 export function isReadableLocalDownload(target: string): boolean {

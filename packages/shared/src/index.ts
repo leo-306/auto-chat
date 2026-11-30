@@ -41,7 +41,10 @@ export const ConfigSchema = z.object({
   maxRetries: z.number().int().min(1).max(10).optional(),
   // Gemini 出图右下角带星芒水印，默认在服务端落盘前就去掉。留开关是因为水印
   // 一旦改版，算法可能从「去干净」退化成「误伤画面」，那时要能一键退回原图。
-  removeGeminiWatermark: z.boolean().default(true)
+  removeGeminiWatermark: z.boolean().default(true),
+  // 豆包 Seedream 5.5 起出的是 HEIC：Chrome 解不了、下游（公众号/图床/视觉模型）
+  // 也大多不收，所以落盘前统一转一次。png 无损但体积约 8 倍，jpeg 有损但只有 1/4。
+  doubaoOutputFormat: z.enum(["png", "jpeg"]).default("png")
 }).superRefine((value, ctx) => {
   if (value.autoRetry && value.maxRetries === undefined) {
     ctx.addIssue({
@@ -65,7 +68,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   doubaoUrl: "https://www.doubao.com/chat/",
   webhookUrls: [],
   autoRetry: false,
-  removeGeminiWatermark: true
+  removeGeminiWatermark: true,
+  doubaoOutputFormat: "png"
 };
 
 export const CreateJobSchema = z.object({

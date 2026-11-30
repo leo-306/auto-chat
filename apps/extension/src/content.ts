@@ -54,7 +54,9 @@ import {
   DOUBAO_PREVIEW_MARKER_SELECTOR,
   hasDoubaoDownloadIcon,
   hasDoubaoVideoDownloadIcon,
-  isDoubaoDownloadControl
+  isDecodableImage,
+  isDoubaoDownloadControl,
+  pickDoubaoPreviewSaveButton
 } from "./imageDownload.js";
 import { hasGeneratingText, isGenerationStopControl } from "./inspect.js";
 import {
@@ -2986,30 +2988,108 @@ async function probeDoubaoImagePreview(image: HTMLImageElement, reason: string):
   }
 }
 
-async function downloadDoubaoImage(image: HTMLImageElement): Promise<Blob> {
+// 豆包 Seedream 5.5 起，生图原图是 HEIC（URL 结尾 ~tplv-…-image_raw.heic）。
+// 一旦浏览器解不出画面（没有 HEVC 解码器、图还没 load 完、或者豆包自己把卡片
+// 画成占位符），<img> 就处在 naturalWidth=0 的状态：点它开不出预览，
+// 「预览 → 下载按钮」这条路整条断掉（表现就是
+// "Timed out waiting for the download to start."）。
+// 但那条签名 URL 本身带 x-expires、可以直接下，字节就是同一张原图，
+// 所以解不出画面的图改走直取，HEIC 由本地服务在落盘前转成 png/jpeg。
+async function fetchDoubaoMediaBlob(image: HTMLImageElement, reason: string): Promise<Blob> {
+  const imageUrl = image.currentSrc || image.src;
+  if (!/^https?:/i.test(imageUrl)) throw new Error(`豆包图片地址不可直取：${imageUrl.slice(0, 60)}`);
+  const media = await chrome.runtime.sendMessage({ type: "FETCH_MEDIA", url: imageUrl }) as
+    | { ok?: boolean; base64?: string; contentType?: string; error?: string }
+    | undefined;
+  if (activeJob) {
+    const timing = performance.getEntriesByName(imageUrl).at(-1) as PerformanceResourceTiming | undefined;
+    await traceJob(activeJob.id, "doubao_download_probe", {
+      reason,
+      path: imageUrl.split("?")[0]?.split("~").at(-1),
+      naturalWidth: image.naturalWidth,
+      naturalHeight: image.naturalHeight,
+      complete: image.complete,
+      responseStatus: timing?.responseStatus,
+      fetchOk: media?.ok,
+      fetchError: media?.error,
+      contentType: media?.contentType,
+      signature: media?.base64?.slice(0, 28),
+      candidateTypes: [...(image.closest("picture")?.querySelectorAll("source") ?? [])].map(source => ({
+        type: source.type,
+        path: source.srcset.split("?")[0]?.split("~").at(-1)
+      }))
+    });
+  }
+  if (!media?.ok || !media.base64) {
+    throw new Error(`豆包图片直取失败：${media?.error ?? "unknown"}`);
+  }
+  return base64ToBlob(media.base64, media.contentType || "image/jpeg");
+}
+
+async function downloadDoubaoImageFromPreview(image: HTMLImageElement): Promise<Blob> {
   image.scrollIntoView({ block: "center", inline: "center" });
   image.click();
-  const saveButton = await waitUntilTruthy(findDoubaoPreviewSaveButton, 5_000);
+  // 必须「预览真的开了」再找按钮：预览没开时页面上仍有下载图标（顶栏入口），
+  // 点到它不会有任何下载，只会白白等满 30 秒。
+  const saveButton = await waitUntilTruthy(
+    () => (isDoubaoImagePreviewOpen() ? findDoubaoPreviewSaveButton() : null),
+    10_000
+  );
   await debugLog("findDoubaoPreviewSaveButton", {
     found: Boolean(saveButton),
     previewOpen: isDoubaoImagePreviewOpen(),
     byIcon: saveButton ? hasDoubaoDownloadIcon(saveButton) : false
   });
   if (!saveButton) {
-    await probeDoubaoImagePreview(image, "save_button_missing");
-    throw new Error("Doubao's image preview save button was not found.");
+    await probeDoubaoImagePreview(image, isDoubaoImagePreviewOpen() ? "save_button_missing" : "preview_not_open");
+    throw new Error(
+      isDoubaoImagePreviewOpen()
+        ? "Doubao's image preview save button was not found."
+        : "Doubao's image preview did not open (the image itself may be undecodable)."
+    );
   }
-  if (!isDoubaoImagePreviewOpen()) await probeDoubaoImagePreview(image, "preview_not_open");
 
   try {
     const point = elementCenterPoint(saveButton);
     await debugLog("doubaoPreviewSaveButtonPoint", { point });
     if (!point) throw new Error("Doubao's image preview save button has no on-screen position to click.");
-    const blob = await requestTrustedClickDownload(() => elementViewportPoint(saveButton), "Doubao image download");
+    const blob = await requestTrustedClickDownload(() => {
+      const measured = elementViewportPoint(saveButton);
+      const hit = measured && document.elementFromPoint(measured.x, measured.y);
+      if (activeJob) void traceJob(activeJob.id, "doubao_click_probe", {
+        measured, width: innerWidth, height: innerHeight,
+        button: describeNodeForTrace(saveButton),
+        hit: hit?.getAttribute("class"),
+        matches: Boolean(hit && saveButton.contains(hit)),
+        ancestor: elementClassName(saveButton.parentElement!),
+        imageLoaded: [...document.images].filter(img => (img.currentSrc || img.src).includes("rc_gen_image")).slice(-5)
+          .map(img => ({ width: img.naturalWidth, height: img.naturalHeight, complete: img.complete }))
+      });
+      return measured;
+    }, "Doubao image download");
     await debugLog("fetchBestImageBlob:doubao real download succeeded", { size: blob.size, type: blob.type });
     return blob;
   } finally {
     closeDoubaoImagePreview();
+  }
+}
+
+async function downloadDoubaoImage(image: HTMLImageElement): Promise<Blob> {
+  // 解不出画面（HEIC）：预览这条路必然失败，别浪费 10 秒，直接取原图。
+  if (!isDecodableImage(image)) {
+    return fetchDoubaoMediaBlob(image, "undecodable_image");
+  }
+  try {
+    return await downloadDoubaoImageFromPreview(image);
+  } catch (error) {
+    // 预览没开 / 按钮认错 / 下载没起来：还有签名 URL 可用，别让整单失败。
+    try {
+      return await fetchDoubaoMediaBlob(image, `preview_failed: ${String(error).slice(0, 120)}`);
+    } catch (fallbackError) {
+      throw new Error(
+        `豆包图片下载失败：预览下载（${String(error)}）与直取原图（${String(fallbackError)}）都没成功。`
+      );
+    }
   }
 }
 
@@ -3473,23 +3553,35 @@ function findGeminiDownloadButton(image: HTMLImageElement): HTMLElement | null {
   }) ?? null;
 }
 
+// 只在预览浮层内部找按钮。整页找是上一版的老 bug：预览没打开时页面上还有
+// 顶栏那个下载入口（实测坐标 x≈2048、y≈14），它同样带着下载图标，于是被
+// 当成图片下载按钮点下去——什么都不会发生，最后 30 秒超时报
+// "Timed out waiting for the download to start."。
 function findDoubaoPreviewSaveButton(): HTMLElement | null {
-  const candidates = [...document.querySelectorAll<HTMLElement>("button,[role='button'],a")].filter(isPresentInLayout);
+  const overlay = doubaoPreviewOverlayRoot();
+  if (!overlay) return null;
+  const candidates = [...overlay.querySelectorAll<HTMLElement>("button,[role='button'],a")];
+  return pickDoubaoPreviewSaveButton(candidates, {
+    isVisible: isPresentInLayout,
+    backgroundColor: element => getComputedStyle(element).backgroundColor
+  });
+}
 
-  // 优先认下载图标：新版预览面板的下载按钮只剩这个特征。取最内层的命中，
-  // 否则包着整条工具条的祖先按钮会先于真正的按钮被 document order 选中。
-  const iconHits = candidates.filter(hasDoubaoDownloadIcon);
-  const innermostIconHit = iconHits.find(element => !iconHits.some(other => other !== element && element.contains(other)));
-  if (innermostIconHit) return innermostIconHit;
-
-  // 老版 UI（以及其它带文案的下载入口）走文本匹配。
-  const labelled = candidates.find(isDoubaoDownloadControl);
-  if (labelled) return labelled;
-
-  // 图标再改一次也别整个流程报废：预览开着时，工具条里唯一的品牌蓝按钮就是下载。
-  if (!isDoubaoImagePreviewOpen()) return null;
-  const blue = candidates.filter(element => getComputedStyle(element).backgroundColor === DOUBAO_BRAND_BLUE);
-  return blue.length === 1 ? blue[0] : null;
+// 预览是盖住整屏的浮层：标注工具只在预览打开时才渲染，所以从它往上找
+// 「覆盖大半屏的祖先」或「position: fixed 的祖先」当浮层根。
+// 找不到就返回 null —— 宁可不点，也不要在整页里乱认按钮。
+function doubaoPreviewOverlayRoot(): HTMLElement | null {
+  const marker = [...document.querySelectorAll<HTMLElement>(DOUBAO_PREVIEW_MARKER_SELECTOR)].find(isPresentInLayout);
+  if (!marker) return null;
+  let fixedAncestor: HTMLElement | null = null;
+  let node: HTMLElement | null = marker;
+  for (let depth = 0; node && depth < 16; depth += 1) {
+    const rect = node.getBoundingClientRect();
+    if (rect.width >= innerWidth * 0.8 && rect.height >= innerHeight * 0.8) return node;
+    if (!fixedAncestor && getComputedStyle(node).position === "fixed") fixedAncestor = node;
+    node = node.parentElement;
+  }
+  return fixedAncestor ?? marker.closest<HTMLElement>("[role='dialog']");
 }
 
 function isDoubaoImagePreviewOpen(): boolean {

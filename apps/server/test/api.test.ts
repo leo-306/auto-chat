@@ -5,6 +5,7 @@ import { PNG } from "pngjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 
 let tmp = "";
 
@@ -528,5 +529,83 @@ describe("isReadableLocalDownload", () => {
 
   it("rejects an empty path", () => {
     expect(isReadableLocalDownload("")).toBe(false);
+  });
+});
+
+// 豆包 Seedream 5.5 出的是 HEIC：插件可能把原始字节直接传上来，
+// 落盘前必须换成 png/jpeg，否则 outputs/ 里会躺一个下游打不开的文件。
+describe("doubao HEIC output conversion", () => {
+  const darwinOnly = process.platform === "darwin" ? it : it.skip;
+
+  // sips 生成一张真 HEIC 当样本，避免用假的 ftyp 头骗过检测。
+  function heicFixture(): Buffer | null {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-chat-heic-fixture-"));
+    const png = path.join(dir, "in.png");
+    const heic = path.join(dir, "out.heic");
+    fs.writeFileSync(png, solidPng(48, 48, [10, 120, 200]));
+    const result = spawnSync("/usr/bin/sips", ["-s", "format", "heic", png, "--out", heic]);
+    const bytes = result.status === 0 && fs.existsSync(heic) ? fs.readFileSync(heic) : null;
+    fs.rmSync(dir, { recursive: true, force: true });
+    return bytes;
+  }
+
+  async function uploadHeic(store: JobStore, jobId: string, bytes: Buffer, filename: string) {
+    const app = await buildServer(store, undefined, false);
+    const response = await app.inject({
+      method: "POST",
+      url: `/jobs/${jobId}/artifacts`,
+      payload: { kind: "output", filename, contentType: "image/heic", dataBase64: bytes.toString("base64") }
+    });
+    await app.close();
+    return response;
+  }
+
+  darwinOnly("converts HEIC to PNG by default and renames the file", async () => {
+    const store = new JobStore(tmp);
+    await store.init();
+    store.createJob({ id: "heic_png", platform: "doubao", prompt: "hi", sourceImages: [], metadata: {} });
+    const heic = heicFixture();
+    expect(heic).not.toBeNull();
+
+    const response = await uploadHeic(store, "heic_png", heic!, "output-01.heic");
+    expect(response.statusCode).toBe(200);
+
+    const outputs = path.join(tmp, "data", "jobs", "heic_png", "outputs");
+    expect(fs.readdirSync(outputs)).toEqual(["output-01.png"]);
+    const saved = fs.readFileSync(path.join(outputs, "output-01.png"));
+    expect(saved.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    store.close();
+  });
+
+  darwinOnly("honours doubaoOutputFormat=jpeg", async () => {
+    const store = new JobStore(tmp);
+    await store.init();
+    store.updateConfig({ doubaoOutputFormat: "jpeg" });
+    store.createJob({ id: "heic_jpg", platform: "doubao", prompt: "hi", sourceImages: [], metadata: {} });
+    const heic = heicFixture();
+    expect(heic).not.toBeNull();
+
+    const response = await uploadHeic(store, "heic_jpg", heic!, "output-01.heic");
+    expect(response.statusCode).toBe(200);
+
+    const outputs = path.join(tmp, "data", "jobs", "heic_jpg", "outputs");
+    expect(fs.readdirSync(outputs)).toEqual(["output-01.jpg"]);
+    const saved = fs.readFileSync(path.join(outputs, "output-01.jpg"));
+    expect(saved.subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]));
+    store.close();
+  });
+
+  it("leaves a genuine PNG untouched", async () => {
+    const store = new JobStore(tmp);
+    await store.init();
+    store.createJob({ id: "plain_png", platform: "doubao", prompt: "hi", sourceImages: [], metadata: {} });
+    const bytes = solidPng(32, 32, [1, 2, 3]);
+
+    const response = await uploadHeic(store, "plain_png", bytes, "output-01.png");
+    expect(response.statusCode).toBe(200);
+
+    const saved = fs.readFileSync(path.join(tmp, "data", "jobs", "plain_png", "outputs", "output-01.png"));
+    expect(saved.equals(bytes)).toBe(true);
+    store.close();
   });
 });

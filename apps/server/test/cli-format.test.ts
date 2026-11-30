@@ -326,7 +326,8 @@ describe("CLI formatting", () => {
       doubaoUrl: "https://www.doubao.com/chat/",
       webhookUrls: [],
       autoRetry: false,
-      removeGeminiWatermark: true
+      removeGeminiWatermark: true,
+      doubaoOutputFormat: "png"
     });
 
     expect(output).toContain("监听环境:");

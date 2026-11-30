@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { hasDoubaoDownloadIcon, isDoubaoDownloadControl } from "../src/imageDownload.js";
+import {
+  hasDoubaoDownloadIcon,
+  isDecodableImage,
+  isDoubaoDownloadControl,
+  pickDoubaoPreviewSaveButton
+} from "../src/imageDownload.js";
 
 // 线上真实的下载图标（箭头指向托盘），只保留开头一段就够断言了。
 const DOWNLOAD_ICON_D =
@@ -49,5 +54,84 @@ describe("豆包预览面板的下载图标", () => {
     expect(hasDoubaoDownloadIcon(withIconPaths("M4.03125 10C5.1356 10.5 6 11"))).toBe(false);
     expect(hasDoubaoDownloadIcon(withIconPaths("M12.0596 22.9451C11.65 22.4"))).toBe(false);
     expect(hasDoubaoDownloadIcon(withIconPaths())).toBe(false);
+  });
+});
+
+describe("图片是否被浏览器解码成功", () => {
+  it("HEIC 这类解不出来的图：complete 为 true 但 naturalWidth 为 0", () => {
+    expect(isDecodableImage({ complete: true, naturalWidth: 0, naturalHeight: 0 })).toBe(false);
+  });
+
+  it("正常渲染出来的图才算可解码", () => {
+    expect(isDecodableImage({ complete: true, naturalWidth: 1344, naturalHeight: 1792 })).toBe(true);
+    expect(isDecodableImage({ complete: false, naturalWidth: 1344, naturalHeight: 1792 })).toBe(false);
+    expect(isDecodableImage({})).toBe(false);
+  });
+});
+
+// 预览浮层里的候选项：只有浮层内的下载图标才算数，顶栏那个同款图标永远不会传进来。
+function previewCandidates(order: Array<{ kind: "icon" | "label" | "blue"; id: string }>) {
+  return order.map(item => {
+    const element = {
+      id: item.id,
+      contains(other: unknown) {
+        return Boolean(other && (other as { id?: string }).id?.startsWith(`${item.id}/`));
+      },
+      querySelectorAll(selector: string) {
+        if (selector !== "svg path") return [];
+        return item.kind === "icon" ? [{ getAttribute: () => DOWNLOAD_ICON_D }] : [];
+      },
+      getAttribute(name: string) {
+        if (item.kind === "label" && name === "aria-label") return "下载图片";
+        return null;
+      },
+      get innerText() {
+        return "";
+      },
+      title: "",
+      className: ""
+    };
+    return element as unknown as HTMLElement & { id: string };
+  });
+}
+
+describe("预览浮层内挑选下载按钮", () => {
+  const visible = () => true;
+  const background = (element: HTMLElement & { id: string }) => (element.id === "blue" ? "rgb(0, 102, 255)" : "rgba(0, 0, 0, 0)");
+
+  it("优先取最内层的下载图标", () => {
+    const picked = pickDoubaoPreviewSaveButton(
+      previewCandidates([{ kind: "icon", id: "toolbar" }, { kind: "icon", id: "toolbar/download" }]),
+      { isVisible: visible, backgroundColor: background }
+    );
+    expect((picked as unknown as { id: string }).id).toBe("toolbar/download");
+  });
+
+  it("没有图标时退回文案匹配", () => {
+    const picked = pickDoubaoPreviewSaveButton(
+      previewCandidates([{ kind: "label", id: "save" }, { kind: "blue", id: "blue" }]),
+      { isVisible: visible, backgroundColor: background }
+    );
+    expect((picked as unknown as { id: string }).id).toBe("save");
+  });
+
+  it("只剩品牌蓝按钮时也认", () => {
+    const picked = pickDoubaoPreviewSaveButton(
+      previewCandidates([{ kind: "blue", id: "blue" }]),
+      { isVisible: visible, backgroundColor: background }
+    );
+    expect((picked as unknown as { id: string }).id).toBe("blue");
+  });
+
+  it("不可见的按钮不参与挑选", () => {
+    const picked = pickDoubaoPreviewSaveButton(
+      previewCandidates([{ kind: "icon", id: "hidden" }]),
+      { isVisible: () => false, backgroundColor: background }
+    );
+    expect(picked).toBeNull();
+  });
+
+  it("浮层里没有候选就返回 null，绝不跨出去乱点", () => {
+    expect(pickDoubaoPreviewSaveButton([], { isVisible: visible, backgroundColor: background })).toBeNull();
   });
 });

@@ -1420,6 +1420,9 @@ function extensionFor(contentType: string): string {
   if (contentType.includes("quicktime")) return "mov";
   if (contentType.includes("jpeg")) return "jpg";
   if (contentType.includes("webp")) return "webp";
+  // 豆包直取原图拿到的是 HEIC：先老实标成 .heic，落盘前由服务端转 PNG 改名，
+  // 不能默认成 png —— 那会得到一个扩展名骗人的文件。
+  if (contentType.includes("heic") || contentType.includes("heif")) return "heic";
   return "png";
 }
 

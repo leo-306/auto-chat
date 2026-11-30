@@ -40,3 +40,41 @@ export function hasDoubaoVideoDownloadIcon(element: Element): boolean {
 // \u54c1\u724c\u84dd\u515c\u5e95\u903b\u8f91\u5fc5\u987b\u9760\u5b83\u628a\u8f93\u5165\u6846\u7684\u53d1\u9001\u6309\u94ae\u6392\u9664\u6389\u2014\u2014\u4e24\u8005\u540c\u8272\u3002
 export const DOUBAO_PREVIEW_MARKER_SELECTOR = "[aria-label^='marker-tool']";
 export const DOUBAO_BRAND_BLUE = "rgb(0, 102, 255)";
+
+// 浏览器解不出来的图（豆包 Seedream 5.5 出的是 HEIC）会走 error 分支：
+// complete 是 true，但 naturalWidth/naturalHeight 永远是 0。这种图点开预览
+// 也渲染不出画面，预览里的下载按钮也就无从谈起，只能改走直取原始 URL。
+export function isDecodableImage(image: {
+  complete?: boolean;
+  naturalWidth?: number;
+  naturalHeight?: number;
+}): boolean {
+  return Boolean(image.complete) && Number(image.naturalWidth) > 0 && Number(image.naturalHeight) > 0;
+}
+
+// 在「预览浮层」内部挑下载按钮。候选项必须由调用方限定在预览浮层里：
+// 整页搜下载图标会先撞上顶栏那个下载入口（y≈14），点下去什么都不发生，
+// 最后表现成 "Timed out waiting for the download to start."。
+export function pickDoubaoPreviewSaveButton<T extends HTMLElement>(
+  candidates: readonly T[],
+  options: {
+    isVisible: (element: T) => boolean;
+    backgroundColor: (element: T) => string;
+  }
+): T | null {
+  const visible = candidates.filter(options.isVisible);
+
+  // 优先认下载图标：新版预览面板的下载按钮只剩这个特征。取最内层的命中，
+  // 否则包着整条工具条的祖先按钮会先于真正的按钮被 document order 选中。
+  const iconHits = visible.filter(hasDoubaoDownloadIcon);
+  const innermostIconHit = iconHits.find(element => !iconHits.some(other => other !== element && element.contains(other)));
+  if (innermostIconHit) return innermostIconHit;
+
+  // 老版 UI（以及其它带文案的下载入口）走文本匹配。
+  const labelled = visible.find(isDoubaoDownloadControl);
+  if (labelled) return labelled;
+
+  // 图标再改一次也别整个流程报废：预览开着时，工具条里唯一的品牌蓝按钮就是下载。
+  const blue = visible.filter(element => options.backgroundColor(element) === DOUBAO_BRAND_BLUE);
+  return blue.length === 1 ? blue[0] : null;
+}
