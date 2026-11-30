@@ -2918,8 +2918,33 @@ function elementViewportPoint(element: HTMLElement): { x: number; y: number } | 
 async function downloadGeminiFullSizeImage(image: HTMLImageElement): Promise<Blob> {
   const button = findGeminiDownloadButton(image);
   if (!button) throw new Error("Gemini's \"Download full-sized image\" button was not found for this image.");
-  if (!elementCenterPoint(button)) throw new Error("Gemini's \"Download full-sized image\" button has no on-screen position to click.");
-  return requestTrustedClickDownload(() => elementViewportPoint(button), "Gemini full-size image download");
+  const hoverPoint = elementCenterPoint(image);
+  if (!hoverPoint) throw new Error("Gemini's generated image has no on-screen position to hover.");
+  if (activeJob) {
+    await traceJob(activeJob.id, "gemini_download_button_found", {
+      sourceId: imageKey(image),
+      button: describeNodeForTrace(button),
+      hoverPoint
+    });
+  }
+
+  return requestHoverClickDownload(
+    hoverPoint,
+    async () => {
+      const point = await waitUntilTruthy(() => {
+        const hoveredButton = findGeminiDownloadButton(image);
+        return hoveredButton && isVisible(hoveredButton) ? elementViewportPoint(hoveredButton) : null;
+      }, 5_000);
+      if (!point && activeJob) {
+        await traceJob(activeJob.id, "gemini_download_button_not_visible_after_hover", {
+          sourceId: imageKey(image),
+          button: findGeminiDownloadButton(image) ? describeNodeForTrace(findGeminiDownloadButton(image)!) : null
+        });
+      }
+      return point;
+    },
+    "Gemini full-size image download"
+  );
 }
 
 
