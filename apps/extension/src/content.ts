@@ -18,6 +18,7 @@ import {
 } from "./geminiVideo.js";
 import { answerGptImagePreferenceComparisons } from "./gptPreference.js";
 import { findGptConversationTurns, gptConversationTurnRole } from "./gptConversation.js";
+import { isJobScopedAssistantImage, pickLatestJobImages } from "./jobScope.js";
 import {
   doubaoModelOptionName,
   doubaoModelTriggerName,
@@ -649,12 +650,21 @@ async function monitorJob(
         }
         if (Date.now() - maybeDoneAt > IMAGE_DONE_STABLE_MS) {
           await traceJob(job.id, "image_collection_started", monitorSnapshot(job, state));
+          const picked = job.platform === "doubao"
+            ? pickLatestJobImages(state.loadedImages, job.expectedImageCount)
+            : state.loadedImages.slice(0, job.expectedImageCount);
+          if (job.platform === "doubao") {
+            await traceJob(job.id, "doubao_images_picked", {
+              candidates: state.loadedImages.map(image => imageKey(image).split("/").pop()?.slice(0, 20)),
+              picked: picked.map(image => imageKey(image).split("/").pop()?.slice(0, 20))
+            });
+          }
           await sendProgress({
             type: "JOB_PROGRESS",
             jobId: job.id,
             status: "done",
             signature: state.signature,
-            images: capturedGptImages ?? await collectImages(state.loadedImages.slice(0, job.expectedImageCount))
+            images: capturedGptImages ?? await collectImages(picked)
           });
           return;
         }
@@ -1156,14 +1166,57 @@ function markEmptyGptImageResubmitted(jobId: string): void {
   sessionStorage.setItem(emptyGptImageResubmitKey(jobId), "1");
 }
 
+// 只认「落在本 job 的 assistant 消息里」的图。旧版按 DOM 位置判断，豆包复用标签页
+// 连跑时会把上一张图的卡片/预览残片算进来（详见 jobScope.ts 的注释）。
 function findJobScopedImages(jobId: string): HTMLImageElement[] {
-  const scope = findJobConversationScope(jobId);
+  const turns = findConversationTurns();
+  const scope = findLatestJobConversationScope(
+    turns.map(turn => ({ role: conversationTurnRole(turn), text: turn.innerText || "" })),
+    jobId
+  );
+  traceScopeCandidates(jobId, turns, scope);
   if (!scope) return [];
 
-  return findLoadedImages(document).filter(img =>
-    !scope.user.contains(img) &&
-    isAfter(img, scope.user) && (!scope.nextUser || isBefore(img, scope.nextUser))
-  );
+  return findLoadedImages(document).filter(image => {
+    const ownerIndex = turns.findIndex(turn => turn.contains(image));
+    return isJobScopedAssistantImage({
+      ownerIndex: ownerIndex === -1 ? null : ownerIndex,
+      ownerRole: ownerIndex === -1 ? null : conversationTurnRole(turns[ownerIndex]!),
+      userIndex: scope.userIndex,
+      nextUserIndex: scope.nextUserIndex
+    });
+  });
+}
+
+// 豆包改 DOM 结构时，「这张图到底属于哪条消息」会静默判错，只表现为采到旧图。
+// 每 3 秒记一次候选图与 turn 归属，事后能直接看出错在哪一环。
+let lastScopeTraceAt = 0;
+function traceScopeCandidates(
+  jobId: string,
+  turns: HTMLElement[],
+  scope: { userIndex: number; assistantIndex: number | null; nextUserIndex: number | null } | null
+): void {
+  if (!activeJob || activeJob.id !== jobId) return;
+  const now = Date.now();
+  if (now - lastScopeTraceAt < 3000) return;
+  lastScopeTraceAt = now;
+  const images = findLoadedImages(document);
+  void traceJob(jobId, "doubao_scope_candidates", {
+    turnCount: turns.length,
+    userIndex: scope?.userIndex ?? null,
+    assistantIndex: scope?.assistantIndex ?? null,
+    nextUserIndex: scope?.nextUserIndex ?? null,
+    turnTexts: turns.slice(-4).map(turn => (turn.innerText || "").replace(/\s+/g, " ").slice(0, 28)),
+    images: images.slice(0, 8).map(image => {
+      const ownerIndex = turns.findIndex(turn => turn.contains(image));
+      return {
+        sid: imageKey(image).split("/").pop()?.slice(0, 20) ?? null,
+        ownerIndex: ownerIndex === -1 ? null : ownerIndex,
+        ownerRole: ownerIndex === -1 ? null : conversationTurnRole(turns[ownerIndex]!),
+        width: image.naturalWidth
+      };
+    })
+  });
 }
 
 function findJobScopeText(jobId: string): string {
@@ -1558,7 +1611,12 @@ function findConversationTurns(): HTMLElement[] {
   // side instead of one.
   const geminiTurns = [...document.querySelectorAll<HTMLElement>("user-query, model-response, dual-model-response")];
   if (geminiTurns.length > 0) return geminiTurns;
-  const doubaoTurns = [...document.querySelectorAll<HTMLElement>("[data-message-id]")].filter(row => (row.innerText || "").trim());
+  // 纯出图的那条助手消息没有任何文字，只挂一张生成图。早先按 innerText 过滤，
+  // 这条消息会被当成空行丢掉，于是「本次任务的 assistant turn」不存在——图片明明
+  // 已经画好，countJobUserTurns 之后的 scope 也认得 user turn，但 assistant 永远
+  // 是 null，采不到图。所以文字为空但确实挂着生成图的行走廊一并保留。
+  const doubaoTurns = [...document.querySelectorAll<HTMLElement>("[data-message-id]")]
+    .filter(row => (row.innerText || "").trim() || findGeneratedImageElements(row).length > 0);
   if (doubaoTurns.length > 0) return doubaoTurns;
   return [...document.querySelectorAll<HTMLElement>("[data-message-author-role]")];
 }
