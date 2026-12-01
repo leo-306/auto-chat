@@ -31,7 +31,9 @@ import {
   DOUBAO_VIDEO_MODE_LABELS,
   doubaoElementMatchesMode,
   normalizeDoubaoModeLabel,
-  DOUBAO_MODE_SETTLE_MS
+  isDoubaoNoImageToolReply,
+  DOUBAO_MODE_SETTLE_MS,
+  DOUBAO_NO_IMAGE_TOOL_MAX_RETRY
 } from "./doubaoMode.js";
 import {
   DOUBAO_VIDEO_MAX_DURATION_SECONDS,
@@ -537,7 +539,7 @@ async function monitorJob(
   let doubaoVideoConfirmClicks = 0;
   let tracedDoubaoVideoControls = false;
   let resubmittedEmptyGptImage = hasResubmittedEmptyGptImage(job.id);
-  let resubmittedDoubaoNoImageTool = hasResubmittedDoubaoNoImageTool(job.id);
+  let doubaoNoImageToolResubmits = doubaoNoImageToolResubmitCount(job.id);
   let lastTraceSignature = "";
   let mediaBlockedAt = 0;
   await traceJob(job.id, "monitor_started", {
@@ -846,25 +848,33 @@ async function monitorJob(
         loadedImageCount: state.loadedImages.length,
         isGenerating: state.isGenerating
       })) {
-        // 豆包新版：全新会话里点「图片生成」，第一条消息仍会被文本会话接走，
-        // 回复「没有可直接调用的图像生成工具」。这时会话已经建出来了，
-        // 刷新后重发一次就能真正落到图片模式（实测第二次必成）。
-        if (!resubmittedDoubaoNoImageTool && isDoubaoNoImageToolReply(job.platform, state.assistantText)) {
-          resubmittedDoubaoNoImageTool = true;
-          markDoubaoNoImageToolResubmitted(job.id);
+        // 豆包把图片请求当成了普通对话，或生图通道临时不可用。不刷新、不等冷却：
+        // 当场把「图片生成」重新点一次、模型重选一次，再把提示词发一遍。
+        if (
+          doubaoNoImageToolResubmits < DOUBAO_NO_IMAGE_TOOL_MAX_RETRY &&
+          isDoubaoNoImageToolReply(job.platform, state.assistantText)
+        ) {
+          doubaoNoImageToolResubmits = markDoubaoNoImageToolResubmitted(job.id);
           await traceJob(job.id, "monitor_recovery_selected", {
             ...monitorSnapshot(job, state),
-            reason: "豆包把图片请求当成了普通对话（新版模式切换在全新会话里未落定）",
-            recoveryMode: "resubmit_after_refresh"
+            reason: "豆包把图片请求当成了普通对话或生图通道暂时不可用，原地重切图片模式后重发",
+            attempt: doubaoNoImageToolResubmits,
+            recoveryMode: "retry_in_place"
           });
-          await sendProgress({
-            type: "JOB_PROGRESS",
-            jobId: job.id,
-            status: "stalled",
-            recoveryMode: "resubmit_after_refresh",
-            errorMessage: "豆包把图片请求当成了普通对话；刷新会话后重发一次。"
-          });
-          return;
+          try {
+            await report(job.id, "sending_prompt");
+            await retryDoubaoImageInPlace(job);
+            lastChangedAt = Date.now();
+            maybeDoneAt = 0;
+            noImageDoneAt = 0;
+            await sleep(MONITOR_INTERVAL_MS);
+            continue;
+          } catch (error) {
+            await traceJob(job.id, "doubao_in_place_retry_failed", {
+              attempt: doubaoNoImageToolResubmits,
+              reason: error instanceof Error ? error.message : String(error)
+            });
+          }
         }
         if (!noImageDoneAt) {
           noImageDoneAt = Date.now();
@@ -1119,23 +1129,19 @@ function countJobUserTurns(jobId: string): number {
     .length;
 }
 
-const DOUBAO_NO_IMAGE_TOOL_REPLY =
-  /没有(可)?直接调用(的)?图像生成工具|没有图像生成工具|不支持.{0,6}图像生成|无法(直接)?生成(这)?(张)?图/;
-
-export function isDoubaoNoImageToolReply(platform: string, assistantText: string): boolean {
-  return platform === "doubao" && DOUBAO_NO_IMAGE_TOOL_REPLY.test(assistantText ?? "");
-}
-
+// 重发次数存在 sessionStorage：刷新页面后同一 tab 还认得到，避免无限重发。
 function doubaoNoImageToolResubmitKey(jobId: string): string {
   return `auto-chat:doubao-no-image-tool-resubmit:${jobId}`;
 }
 
-function hasResubmittedDoubaoNoImageTool(jobId: string): boolean {
-  return sessionStorage.getItem(doubaoNoImageToolResubmitKey(jobId)) === "1";
+function doubaoNoImageToolResubmitCount(jobId: string): number {
+  return Number(sessionStorage.getItem(doubaoNoImageToolResubmitKey(jobId)) ?? "0") || 0;
 }
 
-function markDoubaoNoImageToolResubmitted(jobId: string): void {
-  sessionStorage.setItem(doubaoNoImageToolResubmitKey(jobId), "1");
+function markDoubaoNoImageToolResubmitted(jobId: string): number {
+  const next = doubaoNoImageToolResubmitCount(jobId) + 1;
+  sessionStorage.setItem(doubaoNoImageToolResubmitKey(jobId), String(next));
+  return next;
 }
 
 function emptyGptImageResubmitKey(jobId: string): string {
@@ -1804,11 +1810,36 @@ async function fillPromptAndSendDoubao(job: Job): Promise<void> {
   }
 }
 
-async function enterDoubaoImageMode(): Promise<boolean> {
-  if (isDoubaoImageModeActive()) return false;
+// 豆包回「没有可用的图像生成工具」时，不用等：把「图片生成」重新点一次、
+// 模型重选一次，再把同一条提示词发一遍，就能真正落到图片模式（实测）。
+async function retryDoubaoImageInPlace(job: Job): Promise<void> {
+  await enterDoubaoImageMode({ force: true });
+  await selectDoubaoModel(readDoubaoImageModel(job.metadata), DOUBAO_MODEL_TRIGGER_SELECTOR, job.id, {
+    force: true
+  });
+  const userTurnsBefore = countJobUserTurns(job.id);
+  const composer = fillPrompt(job.prompt);
+  await sleep(300);
+  await submitPromptWithFallback({
+    composer,
+    sendButton: findDoubaoSendButton(),
+    getSendButton: findDoubaoSendButton,
+    // 会话里已经有上一轮的同一条提示词，只能靠「user turn 变多了」确认这次真的发出去了。
+    isSubmitted: async () => countJobUserTurns(job.id) > userTurnsBefore,
+    onWaitingForSubmitReady: () => report(job.id, "waiting_upload_ready"),
+    sleep
+  });
+}
 
-  const button = await waitForDoubaoToolbarButton(DOUBAO_IMAGE_MODE_LABELS);
+async function enterDoubaoImageMode(options: { force?: boolean } = {}): Promise<boolean> {
+  // force：豆包把上一轮当普通对话处理时，即使 UI 上仍在图片模式也要重新点一次，
+  // 让会话模式重新落定（实测原地重做即可，不需要等冷却）。
+  if (!options.force && isDoubaoImageModeActive()) return false;
+
+  const button = await waitForDoubaoToolbarButton(DOUBAO_IMAGE_MODE_LABELS, options.force ? 2_000 : 5_000);
   if (!button) {
+    // 已经在图片模式里、入口因为模式切换而收起了，就只重选模型。
+    if (options.force && isDoubaoImageModeActive()) return false;
     await probeDoubaoComposer("image_mode_button_missing");
     throw new Error(`豆包「${DOUBAO_IMAGE_MODE_LABELS[0]}」按钮未找到。`);
   }
