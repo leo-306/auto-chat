@@ -29,7 +29,9 @@ import {
 import {
   DOUBAO_IMAGE_MODE_LABELS,
   DOUBAO_VIDEO_MODE_LABELS,
-  doubaoElementMatchesMode
+  doubaoElementMatchesMode,
+  normalizeDoubaoModeLabel,
+  DOUBAO_MODE_SETTLE_MS
 } from "./doubaoMode.js";
 import {
   DOUBAO_VIDEO_MAX_DURATION_SECONDS,
@@ -535,6 +537,7 @@ async function monitorJob(
   let doubaoVideoConfirmClicks = 0;
   let tracedDoubaoVideoControls = false;
   let resubmittedEmptyGptImage = hasResubmittedEmptyGptImage(job.id);
+  let resubmittedDoubaoNoImageTool = hasResubmittedDoubaoNoImageTool(job.id);
   let lastTraceSignature = "";
   let mediaBlockedAt = 0;
   await traceJob(job.id, "monitor_started", {
@@ -843,6 +846,26 @@ async function monitorJob(
         loadedImageCount: state.loadedImages.length,
         isGenerating: state.isGenerating
       })) {
+        // 豆包新版：全新会话里点「图片生成」，第一条消息仍会被文本会话接走，
+        // 回复「没有可直接调用的图像生成工具」。这时会话已经建出来了，
+        // 刷新后重发一次就能真正落到图片模式（实测第二次必成）。
+        if (!resubmittedDoubaoNoImageTool && isDoubaoNoImageToolReply(job.platform, state.assistantText)) {
+          resubmittedDoubaoNoImageTool = true;
+          markDoubaoNoImageToolResubmitted(job.id);
+          await traceJob(job.id, "monitor_recovery_selected", {
+            ...monitorSnapshot(job, state),
+            reason: "豆包把图片请求当成了普通对话（新版模式切换在全新会话里未落定）",
+            recoveryMode: "resubmit_after_refresh"
+          });
+          await sendProgress({
+            type: "JOB_PROGRESS",
+            jobId: job.id,
+            status: "stalled",
+            recoveryMode: "resubmit_after_refresh",
+            errorMessage: "豆包把图片请求当成了普通对话；刷新会话后重发一次。"
+          });
+          return;
+        }
         if (!noImageDoneAt) {
           noImageDoneAt = Date.now();
           await sendProgress({
@@ -1094,6 +1117,25 @@ function countJobUserTurns(jobId: string): number {
     .filter(isUserTurn)
     .filter(turn => (turn.innerText || "").includes(`JOB_ID: ${jobId}`))
     .length;
+}
+
+const DOUBAO_NO_IMAGE_TOOL_REPLY =
+  /没有(可)?直接调用(的)?图像生成工具|没有图像生成工具|不支持.{0,6}图像生成|无法(直接)?生成(这)?(张)?图/;
+
+export function isDoubaoNoImageToolReply(platform: string, assistantText: string): boolean {
+  return platform === "doubao" && DOUBAO_NO_IMAGE_TOOL_REPLY.test(assistantText ?? "");
+}
+
+function doubaoNoImageToolResubmitKey(jobId: string): string {
+  return `auto-chat:doubao-no-image-tool-resubmit:${jobId}`;
+}
+
+function hasResubmittedDoubaoNoImageTool(jobId: string): boolean {
+  return sessionStorage.getItem(doubaoNoImageToolResubmitKey(jobId)) === "1";
+}
+
+function markDoubaoNoImageToolResubmitted(jobId: string): void {
+  sessionStorage.setItem(doubaoNoImageToolResubmitKey(jobId), "1");
 }
 
 function emptyGptImageResubmitKey(jobId: string): string {
@@ -1713,10 +1755,14 @@ async function fillPromptAndSendDoubao(job: Job): Promise<void> {
 
   try {
     if (job.mode === "image") {
-      await enterDoubaoImageMode();
+      const enteredByClick = await enterDoubaoImageMode();
       await traceJob(job.id, "doubao_image_composer", await buildDoubaoComposerSnapshot("image_job_start"));
       // 没配模型就按默认的 Seedream 5.5 走，不再沿用页面上次选中的那个。
-      await selectDoubaoModel(readDoubaoImageModel(job.metadata), DOUBAO_MODEL_TRIGGER_SELECTOR, job.id);
+      // 刚点进图片模式时触发按钮上的「Seedream 5.5」只是记忆值，会话模型还没落定，
+      // 直接发会被文本模型接走（回「没有图像生成工具」），所以这时强制重选一次。
+      await selectDoubaoModel(readDoubaoImageModel(job.metadata), DOUBAO_MODEL_TRIGGER_SELECTOR, job.id, {
+        force: enteredByClick
+      });
     }
 
     if (job.mode === "video") {
@@ -1751,32 +1797,62 @@ async function fillPromptAndSendDoubao(job: Job): Promise<void> {
       if (await waitForReloadConversation(job.id)) return;
     }
 
+    await probeDoubaoComposer("submit_timeout");
     throw new RetryableJobError("Prompt was filled but no submitted 豆包 user turn appeared.");
   } finally {
     capture?.stop();
   }
 }
 
-async function enterDoubaoImageMode(): Promise<void> {
-  if (isDoubaoImageModeActive()) return;
+async function enterDoubaoImageMode(): Promise<boolean> {
+  if (isDoubaoImageModeActive()) return false;
 
   const button = await waitForDoubaoToolbarButton(DOUBAO_IMAGE_MODE_LABELS);
   if (!button) {
     await probeDoubaoComposer("image_mode_button_missing");
     throw new Error(`豆包「${DOUBAO_IMAGE_MODE_LABELS[0]}」按钮未找到。`);
   }
-  button.click();
+  const chipsBefore = describeDoubaoModeChips();
+  // 新版入口是 chip，React 只认冒泡到容器上的指针事件，统一走 clickDoubaoControl。
+  const entry = `${button.tagName.toLowerCase()}|${(button.textContent ?? "").replace(/\s+/g, "").slice(0, 12)}`;
+  clickDoubaoControl(button);
 
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (isDoubaoImageModeActive()) return;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (isDoubaoImageModeActive()) {
+      if (activeJob) {
+        await traceJob(activeJob.id, "doubao_image_mode_entered", { entry, waitedMs: attempt * 300 });
+      }
+      // 新版点「图片生成」先只切本地视觉（placeholder、比例面板立刻变），
+      // 会话类型要等路由落定；紧接着发提示词会被当普通对话处理，
+      // 模型回一句「没有可直接调用的图像生成工具」。这里留出落定时间。
+      await sleep(DOUBAO_MODE_SETTLE_MS);
+      if (activeJob) {
+        await traceJob(activeJob.id, "doubao_mode_chips", {
+          phase: "after_settle",
+          before: chipsBefore,
+          after: describeDoubaoModeChips()
+        });
+      }
+      return true;
+    }
     await sleep(300);
   }
+  await probeDoubaoComposer("image_mode_not_activated");
   throw new Error("点击「图像生成」后未能进入图片生成模式。");
 }
 
+// 页面里可能同时挂着多份输入框（对话 / 图片 / 视频各一个，隐藏的那几个仍在 DOM 里）。
+// 只读文档序第一个 [data-placeholder] 会把隐藏的图片输入框当成「已进入图片模式」，
+// 于是跳过点模式的步骤，直接拿文本模型去发图片提示词，模型只会回一句「没有图像生成工具」。
+// 2026-12 豆包改版后就是这样挂的：必须以「可见」为准。
+function doubaoVisiblePlaceholders(): string[] {
+  return [...document.querySelectorAll<HTMLElement>("[data-placeholder]")]
+    .filter(isPresentInLayout)
+    .map(element => element.getAttribute("data-placeholder") ?? "");
+}
+
 function isDoubaoImageModeActive(): boolean {
-  const placeholderEl = document.querySelector("[data-placeholder]");
-  return placeholderEl?.getAttribute("data-placeholder") === "描述你想要的图片";
+  return doubaoVisiblePlaceholders().includes("描述你想要的图片");
 }
 
 async function enterDoubaoVideoMode(): Promise<void> {
@@ -1794,8 +1870,7 @@ async function enterDoubaoVideoMode(): Promise<void> {
 }
 
 function isDoubaoVideoModeActive(): boolean {
-  const placeholderEl = document.querySelector("[data-placeholder]");
-  return placeholderEl?.getAttribute("data-placeholder") === "描述你想要的视频";
+  return doubaoVisiblePlaceholders().includes("描述你想要的视频");
 }
 
 // 豆包 actionbar 上的控件是 radix dropdown，data-* 属性比 class 稳定得多。
@@ -1944,7 +2019,12 @@ function readAppliedDoubaoVideoSeconds(): number | undefined {
   return parseDoubaoVideoParamsTrigger(text)?.seconds;
 }
 
-async function selectDoubaoModel(model: string, triggerSelector: string, jobId?: string): Promise<void> {
+async function selectDoubaoModel(
+  model: string,
+  triggerSelector: string,
+  jobId?: string,
+  options: { force?: boolean } = {}
+): Promise<void> {
   const trigger = document.querySelector<HTMLElement>(triggerSelector);
   if (!trigger) {
     const controls = describeDoubaoComposerControls();
@@ -1952,7 +2032,7 @@ async function selectDoubaoModel(model: string, triggerSelector: string, jobId?:
     throw new Error(`豆包「模型」按钮未找到，可能不在对应的生成模式。输入区控件：${controls.join(" | ")}`);
   }
   if (jobId) await traceJob(jobId, "doubao_model_trigger", { wanted: model, triggerText: trigger.innerText ?? "" });
-  if (isDoubaoModelSelected(trigger.innerText ?? "", model)) {
+  if (!options.force && isDoubaoModelSelected(trigger.innerText ?? "", model)) {
     if (jobId) await traceJob(jobId, "doubao_model_already_selected", { wanted: model });
     return;
   }
@@ -2014,20 +2094,69 @@ function closeDoubaoDropdown(): void {
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
 }
 
-function findDoubaoToolbarButton(labels: readonly string[]): HTMLButtonElement | null {
-  return [...document.querySelectorAll<HTMLButtonElement>("button,[role='button']")]
-    .find(button => isVisible(button) && doubaoElementMatchesMode([
-      button.innerText,
-      button.getAttribute("aria-label"),
-      button.getAttribute("title")
+// 2026-12 豆包改版：模式入口是输入框下方那排 chip（对话 › / 项目 › / 图片生成 / 视频生成 …），
+// 纯文本 div，没有 button/role/testid。所以按「文案完全一致的最内层节点」认，
+// 再往上找真正可点击的容器去点 —— 点叶子的文字节点不会触发 React 的切换。
+function doubaoModeChipLeaves(labels: readonly string[]): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>("*")].filter(element => {
+    if (element.childElementCount > 3 || !isPresentInLayout(element)) return false;
+    if (!doubaoElementMatchesMode([element.textContent], labels)) return false;
+    // 只认最内层：容器会带着同样的文本
+    return ![...element.querySelectorAll<HTMLElement>("*")]
+      .some(child => doubaoElementMatchesMode([child.textContent], labels));
+  });
+}
+
+function doubaoClickableAncestor(leaf: HTMLElement): HTMLElement | null {
+  let node: HTMLElement | null = leaf;
+  for (let depth = 0; node && depth < 6; depth += 1) {
+    const role = node.getAttribute("role");
+    if (node.tagName === "BUTTON" || node.tagName === "A" || role === "button" || role === "tab") return node;
+    if (getComputedStyle(node).cursor === "pointer") return node;
+    node = node.parentElement;
+  }
+  return null;
+}
+
+function findDoubaoToolbarButton(labels: readonly string[]): HTMLElement | null {
+  const leaves = doubaoModeChipLeaves(labels);
+  if (leaves.length > 0) {
+    // 页面别处也可能有同名文本（会话标题之类），取离输入框最近的那一排。
+    const anchor = [...document.querySelectorAll<HTMLElement>("[data-placeholder]")].find(isPresentInLayout);
+    const anchorTop = anchor?.getBoundingClientRect().top ?? 0;
+    const near = leaves
+      .filter(leaf => leaf.getBoundingClientRect().top >= anchorTop - 40)
+      .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+    const target = near[0] ?? leaves[leaves.length - 1];
+    return doubaoClickableAncestor(target) ?? target;
+  }
+
+  return [...document.querySelectorAll<HTMLElement>("button,[role='button'],[role='tab']")]
+    .find(element => isPresentInLayout(element) && doubaoElementMatchesMode([
+      element.innerText,
+      element.getAttribute("aria-label"),
+      element.getAttribute("title")
     ], labels)) ?? null;
+}
+
+// 诊断用：把模式 chip 的选中态、可点击容器、cursor 一并记进 trace。
+function describeDoubaoModeChips(): string[] {
+  const labels = ["对话", "项目", ...DOUBAO_IMAGE_MODE_LABELS, ...DOUBAO_VIDEO_MODE_LABELS, "帮我写作", "音乐生成", "录音转写"];
+  return doubaoModeChipLeaves(labels).slice(0, 12).map(leaf => {
+    const host = doubaoClickableAncestor(leaf) ?? leaf;
+    return `${(leaf.textContent ?? "").trim().slice(0, 8)}|leaf=${leaf.tagName.toLowerCase()}`
+      + `|host=${host.tagName.toLowerCase()}${host.getAttribute("role") ? `[${host.getAttribute("role")}]` : ""}`
+      + `|sel=${host.getAttribute("aria-selected") ?? host.getAttribute("data-state") ?? "-"}`
+      + `|cursor=${getComputedStyle(host).cursor}`
+      + `|cls=${(host.className || "").toString().slice(0, 60)}`;
+  });
 }
 
 // 打开标签页后 actionbar 是异步渲染的，按钮晚到几秒很常见，先等再报错。
 async function waitForDoubaoToolbarButton(
   labels: readonly string[],
   timeoutMs = 5_000
-): Promise<HTMLButtonElement | null> {
+): Promise<HTMLElement | null> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const button = findDoubaoToolbarButton(labels);
@@ -2082,7 +2211,7 @@ async function buildDoubaoComposerSnapshot(reason: string): Promise<Record<strin
     .filter(isVisible)
     .map(element => element.outerHTML.slice(0, 400));
   const placeholderAttrs = [...document.querySelectorAll<HTMLElement>("[data-placeholder]")]
-    .map(element => element.getAttribute("data-placeholder") ?? "");
+    .map(element => `${element.getAttribute("data-placeholder") ?? ""}${isPresentInLayout(element) ? "（可见）" : "（隐藏）"}`);
   const testids = [...new Set([...document.querySelectorAll<HTMLElement>("[data-testid]")]
     .map(element => element.getAttribute("data-testid") ?? ""))].filter(Boolean);
   const actionbarKeys = [...new Set([...document.querySelectorAll<HTMLElement>(
@@ -2095,6 +2224,35 @@ async function buildDoubaoComposerSnapshot(reason: string): Promise<Record<strin
     .filter(isVisible)
     .map(element => elementLabel(element).slice(0, 20))
     .slice(0, 40);
+  // 2026-12 豆包改版后输入区不再有「图片生成」按钮，data-input-engine-* 全线消失，
+  // 入口变成 data-testid（chat_input_* / skill_bar_*）。这里把输入区整段结构和这些节点的
+  // outerHTML 都带出来，才够照着改选择器。
+  const composerRoot = document.querySelector<HTMLElement>(
+    "[data-testid='chat_input'],#input-engine-container"
+  ) ?? doubaoComposerRoot();
+  const composerTestidNodes = [...document.querySelectorAll<HTMLElement>(
+    "[data-testid^='chat_input'],[data-testid^='skill_bar'],[data-testid*='mode'],[data-testid*='conversation-mode']"
+  )]
+    .filter(isPresentInLayout)
+    .map(element => `${element.getAttribute("data-testid")} :: ${element.outerHTML.slice(0, 260)}`)
+    .slice(0, 24);
+  // 新版模式入口（对话 / 项目 / 图片生成 / 视频生成 …）是一排 chip，未必是 button，
+  // 也未必带 data-testid。按「文本完全一致的最内层节点」扫一遍，把 tag/role/class 记下来。
+  const modeEntryLabels = new Set(["对话", "项目", "图片生成", "图像生成", "视频生成", "更多技能"]);
+  const modeEntryCandidates = [...document.querySelectorAll<HTMLElement>("*")]
+    .filter(element => {
+      if (element.childElementCount > 4 || !isPresentInLayout(element)) return false;
+      const text = (element.textContent ?? "").replace(/\s+/g, "").trim();
+      if (!modeEntryLabels.has(text)) return false;
+      return ![...element.querySelectorAll<HTMLElement>("*")].some(child =>
+        modeEntryLabels.has((child.textContent ?? "").replace(/\s+/g, "").trim()));
+    })
+    .map(element => `${element.tagName.toLowerCase()}`
+      + `${element.getAttribute("role") ? `[role=${element.getAttribute("role")}]` : ""}`
+      + `${element.getAttribute("data-testid") ? `[${element.getAttribute("data-testid")}]` : ""}`
+      + ` cls=${(element.className || "").toString().slice(0, 80)}`
+      + ` html=${element.outerHTML.slice(0, 160)}`)
+    .slice(0, 20);
   return {
     reason,
     href: location.href,
@@ -2104,6 +2262,11 @@ async function buildDoubaoComposerSnapshot(reason: string): Promise<Record<strin
     editables,
     testids: testids.slice(0, 60),
     actionbarKeys,
+    actionbarControls: describeDoubaoActionbarControls(),
+    composerControls: describeDoubaoComposerControls(),
+    composerTestidNodes,
+    modeEntryCandidates,
+    composerOuterHtml: (composerRoot?.outerHTML ?? "").slice(0, 14000),
     buttons,
     bodyText: (document.body?.innerText ?? "").slice(0, 300)
   };
