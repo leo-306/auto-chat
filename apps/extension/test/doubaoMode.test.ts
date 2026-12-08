@@ -2,10 +2,15 @@ import { describe, expect, it } from "vitest";
 import {
   DOUBAO_IMAGE_MODE_LABELS,
   DOUBAO_VIDEO_MODE_LABELS,
+  DOUBAO_REFUSAL_NUDGE_MAX,
+  DOUBAO_REFUSAL_NUDGE_STABLE_MS,
+  doubaoContinueNudgePrompt,
   doubaoElementMatchesMode,
+  isDoubaoApologyReply,
   isDoubaoNoImageToolReply,
   matchesDoubaoModeLabel,
-  normalizeDoubaoModeLabel
+  normalizeDoubaoModeLabel,
+  shouldNudgeDoubaoImageRefusal
 } from "../src/doubaoMode.js";
 
 describe("豆包模式按钮文案匹配", () => {
@@ -52,5 +57,62 @@ describe("豆包「没有图像生成工具」回复识别", () => {
     expect(isDoubaoNoImageToolReply("gpt", samples[0])).toBe(false);
     expect(isDoubaoNoImageToolReply("doubao", "已经为你生成好了，见上方图片。")).toBe(false);
     expect(isDoubaoNoImageToolReply("doubao", "")).toBe(false);
+  });
+});
+
+describe("豆包「抱歉」软拒绝追问", () => {
+  // 2026-12-08 真实回复：动词被「直接」隔开、工具名远在替代方案里，
+  // 「没有生图工具」和 media refusal 两条正则都不命中，只能靠道歉词识别。
+  const screenshotReply =
+    "抱歉，我无法直接生成该 JOB_ID 对应的图片。如果你需要，我可以帮你把这段提示词优化成可直接用于生图工具的版本，或者继续调整画面细节，你要吗？";
+
+  it("识别出截图里的软拒绝，且两条老正则都不命中", () => {
+    expect(isDoubaoApologyReply("doubao", screenshotReply)).toBe(true);
+    expect(isDoubaoNoImageToolReply("doubao", screenshotReply)).toBe(false);
+  });
+
+  it("中英文道歉都能认，非豆包平台不认", () => {
+    expect(isDoubaoApologyReply("doubao", "Sorry, I can't generate the image for that JOB_ID directly.")).toBe(true);
+    expect(isDoubaoApologyReply("doubao", "对不起，我无法按这个要求出图。")).toBe(true);
+    expect(isDoubaoApologyReply("gpt", screenshotReply)).toBe(false);
+    expect(isDoubaoApologyReply("doubao", "")).toBe(false);
+    expect(isDoubaoApologyReply("doubao", "图片已生成，见上方。")).toBe(false);
+  });
+
+  it("追问文案必须带 JOB_ID，否则图片 scope 认不到这一轮", () => {
+    const prompt = doubaoContinueNudgePrompt("huicun_cover_poster_9x16");
+    expect(prompt).toContain("JOB_ID: huicun_cover_poster_9x16");
+    // 追问要明确堵掉「要不要我帮你优化提示词」这个岔口
+    expect(prompt).toMatch(/不要|不用/);
+    expect(prompt).toMatch(/提示词/);
+  });
+
+  const baseCase = {
+    platform: "doubao",
+    mode: "image",
+    assistantText: screenshotReply,
+    loadedImageCount: 0,
+    isGenerating: false,
+    nudgeCount: 0,
+    completedWithoutImagesAt: 1_000,
+    now: 1_000 + DOUBAO_REFUSAL_NUDGE_STABLE_MS
+  };
+
+  it("回复稳下来之后才追问", () => {
+    expect(shouldNudgeDoubaoImageRefusal(baseCase)).toBe(true);
+    expect(shouldNudgeDoubaoImageRefusal({
+      ...baseCase,
+      now: baseCase.completedWithoutImagesAt + DOUBAO_REFUSAL_NUDGE_STABLE_MS - 1
+    })).toBe(false);
+    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, completedWithoutImagesAt: 0 })).toBe(false);
+  });
+
+  it("追问次数用满、已经出图、还在生成、非图片任务都不再追问", () => {
+    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, nudgeCount: DOUBAO_REFUSAL_NUDGE_MAX })).toBe(false);
+    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, loadedImageCount: 1 })).toBe(false);
+    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, isGenerating: true })).toBe(false);
+    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, mode: "video" })).toBe(false);
+    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, platform: "gpt" })).toBe(false);
+    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, assistantText: "图片已生成，见上方。" })).toBe(false);
   });
 });

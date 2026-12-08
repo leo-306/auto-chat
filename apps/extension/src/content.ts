@@ -33,8 +33,11 @@ import {
   doubaoElementMatchesMode,
   normalizeDoubaoModeLabel,
   isDoubaoNoImageToolReply,
+  doubaoContinueNudgePrompt,
+  shouldNudgeDoubaoImageRefusal,
   DOUBAO_MODE_SETTLE_MS,
-  DOUBAO_NO_IMAGE_TOOL_MAX_RETRY
+  DOUBAO_NO_IMAGE_TOOL_MAX_RETRY,
+  DOUBAO_REFUSAL_NUDGE_MAX
 } from "./doubaoMode.js";
 import {
   DOUBAO_VIDEO_MAX_DURATION_SECONDS,
@@ -545,6 +548,7 @@ async function monitorJob(
   let tracedDoubaoVideoControls = false;
   let resubmittedEmptyGptImage = hasResubmittedEmptyGptImage(job.id);
   let doubaoNoImageToolResubmits = doubaoNoImageToolResubmitCount(job.id);
+  let doubaoRefusalNudges = doubaoRefusalNudgeCount(job.id);
   let lastTraceSignature = "";
   let mediaBlockedAt = 0;
   await traceJob(job.id, "monitor_started", {
@@ -899,6 +903,47 @@ async function monitorJob(
             signature: state.signature
           });
         }
+
+        // 豆包生图的软拒绝：只回一句「抱歉，我无法直接生成…你要吗？」把球踢回来，
+        // 页面从此没有任何 loading，等下去只会等满宽限期再判失败。
+        // 处理办法是按人接话的方式补一条「继续出图」的追问，把对话接着往下推。
+        // 追问期间不刷新、不重切模式；模式被吞掉时（占位符已经不是图片模式）先补一次。
+        if (shouldNudgeDoubaoImageRefusal({
+          platform: job.platform,
+          mode: job.mode,
+          assistantText: state.assistantText,
+          loadedImageCount: state.loadedImages.length,
+          isGenerating: state.isGenerating,
+          nudgeCount: doubaoRefusalNudges,
+          completedWithoutImagesAt: noImageDoneAt,
+          now: Date.now()
+        })) {
+          doubaoRefusalNudges = markDoubaoRefusalNudged(job.id);
+          const reason = state.assistantText.replace(/\s+/g, " ").trim().slice(0, MEDIA_BLOCK_MAX_TEXT_LENGTH);
+          await traceJob(job.id, "monitor_recovery_selected", {
+            ...monitorSnapshot(job, state),
+            reason: "豆包用道歉把生图请求推回来了，按原提示词补一条「继续出图」的追问",
+            replyText: reason,
+            attempt: doubaoRefusalNudges,
+            maxAttempts: DOUBAO_REFUSAL_NUDGE_MAX,
+            recoveryMode: "retry_with_nudge"
+          });
+          try {
+            await report(job.id, "sending_prompt");
+            await nudgeDoubaoContinue(job);
+            lastChangedAt = Date.now();
+            maybeDoneAt = 0;
+            noImageDoneAt = 0;
+            await sleep(MONITOR_INTERVAL_MS);
+            continue;
+          } catch (error) {
+            await traceJob(job.id, "doubao_refusal_nudge_failed", {
+              attempt: doubaoRefusalNudges,
+              reason: error instanceof Error ? error.message : String(error)
+            });
+          }
+        }
+
         if (shouldGiveUpOnMissingImages({
           platform: job.platform,
           completedWithoutImagesAt: noImageDoneAt,
@@ -1155,6 +1200,21 @@ function doubaoNoImageToolResubmitCount(jobId: string): number {
 function markDoubaoNoImageToolResubmitted(jobId: string): number {
   const next = doubaoNoImageToolResubmitCount(jobId) + 1;
   sessionStorage.setItem(doubaoNoImageToolResubmitKey(jobId), String(next));
+  return next;
+}
+
+// 追问次数同样记在 sessionStorage：刷新后同一个 tab 仍认得到，避免无限追问。
+function doubaoRefusalNudgeKey(jobId: string): string {
+  return `auto-chat:doubao-refusal-nudge:${jobId}`;
+}
+
+function doubaoRefusalNudgeCount(jobId: string): number {
+  return Number(sessionStorage.getItem(doubaoRefusalNudgeKey(jobId)) ?? "0") || 0;
+}
+
+function markDoubaoRefusalNudged(jobId: string): number {
+  const next = doubaoRefusalNudgeCount(jobId) + 1;
+  sessionStorage.setItem(doubaoRefusalNudgeKey(jobId), String(next));
   return next;
 }
 
@@ -1887,6 +1947,29 @@ async function retryDoubaoImageInPlace(job: Job): Promise<void> {
     sendButton: findDoubaoSendButton(),
     getSendButton: findDoubaoSendButton,
     // 会话里已经有上一轮的同一条提示词，只能靠「user turn 变多了」确认这次真的发出去了。
+    isSubmitted: async () => countJobUserTurns(job.id) > userTurnsBefore,
+    onWaitingForSubmitReady: () => report(job.id, "waiting_upload_ready"),
+    sleep
+  });
+}
+
+// 豆包只回一句「抱歉，我无法直接生成…你要吗？」时，按人接话的方式补一条追问，
+// 把「要么优化提示词、要么继续调细节」这个岔口直接堵掉，让它接着出图。
+// 追问文案本身带 JOB_ID：既让这一轮成为新的 scope 锚点（否则采不到图），
+// 也正好用 countJobUserTurns 判断这次到底发出去了没有。
+async function nudgeDoubaoContinue(job: Job): Promise<void> {
+  // 软拒绝常常是会话模式被吞回文本模式的表现；占位符已经不是图片模式就先补一次。
+  // 这里不 force 重点 chip：模式还在时重点一次纯属多余的风险。
+  if (!isDoubaoImageModeActive()) await enterDoubaoImageMode();
+
+  const prompt = doubaoContinueNudgePrompt(job.id);
+  const userTurnsBefore = countJobUserTurns(job.id);
+  const composer = fillPrompt(prompt);
+  await sleep(300);
+  await submitPromptWithFallback({
+    composer,
+    sendButton: findDoubaoSendButton(),
+    getSendButton: findDoubaoSendButton,
     isSubmitted: async () => countJobUserTurns(job.id) > userTurnsBefore,
     onWaitingForSubmitReady: () => report(job.id, "waiting_upload_ready"),
     sleep

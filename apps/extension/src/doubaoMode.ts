@@ -46,3 +46,56 @@ export function isDoubaoNoImageToolReply(platform: string, assistantText: string
 // 不用等冷却：出现这类回复时，当场把「图片生成」重新点一次、模型重选一次再发，
 // 基本一次就能过（实测失败后原地重做即可出图）。最多重做 2 次。
 export const DOUBAO_NO_IMAGE_TOOL_MAX_RETRY = 2;
+
+// 另一类更隐蔽的「软拒绝」：不报错、也不出图，只用一句道歉把请求推回来，
+// 顺手给几个替代方案征求意见（「…你要吗？」），等于把球踢回给人等回话。
+// 实测样本（2026-12-08）：
+//   「抱歉，我无法直接生成该 JOB_ID 对应的图片。如果你需要，我可以帮你把这段提示词
+//     优化成可直接用于生图工具的版本，或者继续调整画面细节，你要吗？」
+//   「Sorry, I can't generate the image for that JOB_ID directly.」
+// 这类话术和上面那条不同：动词被「直接」隔开、工具名出现在老远的一句替代方案里，
+// 所以两条正则都不命中，任务只能干等宽限期。这里退一步，只认道歉词本身：
+// 调用点已经限定在「图片任务 + 回复已结束 + 一张图都没有」，
+// 正常出图时的客套话（「抱歉让你久等了，图片已生成」）走不到这里。
+const DOUBAO_APOLOGY_PATTERN = /抱歉|对不起|不好意思|sorry|apolog/i;
+
+export function isDoubaoApologyReply(platform: string, assistantText: string): boolean {
+  return platform === "doubao" && DOUBAO_APOLOGY_PATTERN.test(assistantText ?? "");
+}
+
+// 追问文案里必须带 JOB_ID，这不是凑数：产物图的归属靠「含 JOB_ID 的那条 user turn」
+// 圈定（findLatestJobConversationScope），下一条不含 JOB_ID 的 user turn 会把这一轮
+// 出图挡在 scope 外面，任务就永远采不到图。所以追问要自带 JOB_ID，才能把自己
+// 变成新的 scope 锚点，同时让 countJobUserTurns 也数得到这次提交。
+export function doubaoContinueNudgePrompt(jobId: string): string {
+  return [
+    `JOB_ID: ${jobId}`,
+    "继续，直接生成图片就行：不用解释原因，不用征求我的同意，也不要改写或优化上面的提示词。"
+  ].join("\n");
+}
+
+// 追问不用刷新、也不用等冷却：一句「继续」把话接回去，多数情况下一轮就出图。
+// 给 3 次机会，仍不出图就交回原来的失败判定（failed_retryable）。
+export const DOUBAO_REFUSAL_NUDGE_MAX = 3;
+
+// 回复是流式输出的，正文可能还没写完就被判「已结束」，先稳 8 秒再插话，
+// 免得把一条正在生成的正常回复打断成两次请求。
+export const DOUBAO_REFUSAL_NUDGE_STABLE_MS = 8_000;
+
+export function shouldNudgeDoubaoImageRefusal(input: {
+  platform: string;
+  mode: string;
+  assistantText: string;
+  loadedImageCount: number;
+  isGenerating: boolean;
+  nudgeCount: number;
+  completedWithoutImagesAt: number;
+  now: number;
+}): boolean {
+  if (input.platform !== "doubao" || input.mode !== "image") return false;
+  if (input.isGenerating || input.loadedImageCount > 0) return false;
+  if (input.nudgeCount >= DOUBAO_REFUSAL_NUDGE_MAX) return false;
+  if (!isDoubaoApologyReply(input.platform, input.assistantText)) return false;
+  return input.completedWithoutImagesAt > 0 &&
+    input.now - input.completedWithoutImagesAt >= DOUBAO_REFUSAL_NUDGE_STABLE_MS;
+}
