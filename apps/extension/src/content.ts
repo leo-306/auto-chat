@@ -116,6 +116,10 @@ const EMPTY_GPT_IMAGE_RECOVERY_DELAY_MS = 10_000;
 // Gemini can take longer than the generic stall threshold to render a
 // single image, so its dedicated loop keeps a larger lower bound.
 const GEMINI_IMAGE_STALL_MIN_MS = 480_000;
+// background.ts 抓一次下载默认只等 30 秒。Gemini 的原图是几 MB 的整图，
+// 慢网络下点完「下载原图」到真正落盘经常超过 30 秒，会被误判成
+// "Timed out waiting for the download to start."，所以这里单独放宽。
+const GEMINI_IMAGE_DOWNLOAD_CAPTURE_TIMEOUT_MS = 120_000;
 const answeredGptImagePreferenceComparisons = new WeakSet<HTMLElement>();
 
 type CollectedImage = {
@@ -3117,7 +3121,8 @@ async function requestTrustedClickDownload(
 async function requestHoverClickDownload(
   hoverPoint: { x: number; y: number },
   measureClickPoint: () => Promise<{ x: number; y: number } | null>,
-  failureLabel: string
+  failureLabel: string,
+  timeoutMs?: number
 ): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const port = chrome.runtime.connect({ name: "image-download-capture" });
@@ -3153,7 +3158,7 @@ async function requestHoverClickDownload(
     port.onDisconnect.addListener(() => {
       finishError("Connection to the extension background script was lost before the download completed.");
     });
-    port.postMessage({ type: "REQUEST_HOVER_DOWNLOAD", hoverPoint });
+    port.postMessage({ type: "REQUEST_HOVER_DOWNLOAD", hoverPoint, timeoutMs });
   });
 }
 
@@ -3197,7 +3202,8 @@ async function downloadGeminiFullSizeImage(image: HTMLImageElement): Promise<Blo
       }
       return point;
     },
-    "Gemini full-size image download"
+    "Gemini full-size image download",
+    GEMINI_IMAGE_DOWNLOAD_CAPTURE_TIMEOUT_MS
   );
 }
 

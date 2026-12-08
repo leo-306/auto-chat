@@ -977,6 +977,17 @@ async function requestDispatch(platform: JobPlatform): Promise<void> {
 // respawns in between.
 let downloadQueueTail: Promise<unknown> = Promise.resolve();
 const DOWNLOAD_CAPTURE_TIMEOUT_MS = 30_000;
+// 调用方（比如 Gemini 全尺寸原图）可以按平台单独要求更长的等待上限；
+// 这里只做范围兜底，避免传进 0 / NaN / 离谱的大值把某次抓取挂死。
+const MIN_DOWNLOAD_CAPTURE_TIMEOUT_MS = 5_000;
+const MAX_DOWNLOAD_CAPTURE_TIMEOUT_MS = 600_000;
+
+function resolveDownloadCaptureTimeout(timeoutMs: number | undefined): number {
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return DOWNLOAD_CAPTURE_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(timeoutMs, MIN_DOWNLOAD_CAPTURE_TIMEOUT_MS), MAX_DOWNLOAD_CAPTURE_TIMEOUT_MS);
+}
 
 type PendingCapture = {
   downloadId: number | null;
@@ -1043,6 +1054,7 @@ chrome.runtime.onConnect.addListener(port => {
     type?: string;
     point?: { x: number; y: number } | null;
     hoverPoint?: { x: number; y: number };
+    timeoutMs?: number;
   }) => {
     if (tabId === undefined) return;
     if (message?.type === "CLICK_AT") {
@@ -1054,7 +1066,11 @@ chrome.runtime.onConnect.addListener(port => {
       const point = message.point as { x: number; y: number } | undefined;
       // 坐标要在 attach 之后再量一次：debugger 挂上会多出调试提示栏，视口变矮，
       // 贴底/居中的按钮会整体位移（实测底部按钮会飞 48px），attach 前的坐标就打到空气上了。
-      const turn = downloadQueueTail.then(() => captureOneDownload(port, () => dispatchTrustedClickAfterMeasure(port, tabId, point)));
+      const turn = downloadQueueTail.then(() => captureOneDownload(
+        port,
+        () => dispatchTrustedClickAfterMeasure(port, tabId, point),
+        message.timeoutMs
+      ));
       // Swallow rejections in the chain itself so one failed/aborted capture
       // doesn't permanently jam the queue for requests behind it.
       downloadQueueTail = turn.catch(() => {});
@@ -1071,7 +1087,11 @@ chrome.runtime.onConnect.addListener(port => {
         }, HOVER_MEASURE_TIMEOUT_MS);
       });
       const turn = downloadQueueTail.then(() =>
-        captureOneDownload(port, () => dispatchTrustedHoverClick(port, tabId, hoverPoint, waitForClickPoint)));
+        captureOneDownload(
+          port,
+          () => dispatchTrustedHoverClick(port, tabId, hoverPoint, waitForClickPoint),
+          message.timeoutMs
+        ));
       downloadQueueTail = turn.catch(() => {});
     }
   });
@@ -1185,7 +1205,11 @@ async function dispatchTrustedClickAt(target: chrome.debugger.Debuggee, point: {
   await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", { type: "mouseReleased", ...args });
 }
 
-function captureOneDownload(port: chrome.runtime.Port, dispatch: () => Promise<void>): Promise<void> {
+function captureOneDownload(
+  port: chrome.runtime.Port,
+  dispatch: () => Promise<void>,
+  timeoutMs?: number
+): Promise<void> {
   return new Promise(resolve => {
     let settled = false;
     let disconnected = false;
@@ -1230,7 +1254,7 @@ function captureOneDownload(port: chrome.runtime.Port, dispatch: () => Promise<v
     // 视频那条路要在 attach 之后才量坐标，等待期算在 dispatch 里；
     // 下载本身的超时从真的点下去之后才开始计。
     dispatch().then(() => {
-      timeout = setTimeout(timeoutError, DOWNLOAD_CAPTURE_TIMEOUT_MS);
+      timeout = setTimeout(timeoutError, resolveDownloadCaptureTimeout(timeoutMs));
     }, error => {
       finish({ ok: false, error: `Failed to dispatch a trusted click via chrome.debugger: ${String(error)}` });
     });
