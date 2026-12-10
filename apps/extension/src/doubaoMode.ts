@@ -116,3 +116,25 @@ export function shouldNudgeDoubaoTextOnlyImageReply(input: {
 }
 
 export const shouldNudgeDoubaoImageRefusal = shouldNudgeDoubaoTextOnlyImageReply;
+
+// 豆包对图片卡片有可视区/前台懒加载：标签页在后台或图片未滚入视口时，
+// <img> 不会挂出真实 src，监控会一直看到 pageImageCount=0 直到 5 分钟停滞超时。
+// 当豆包生图任务超过 30 秒无变化且尚未凑齐图片时，按固定间隔激活一次标签页并滚到底部触发懒加载。
+export const DOUBAO_IMAGE_WAKE_INTERVAL_MS = 30_000;
+
+export function shouldWakeDoubaoImageTab(input: {
+  platform: string;
+  mode: string;
+  loadedImageCount: number;
+  expectedImageCount: number;
+  isGenerating: boolean;
+  idleMs: number;
+  lastWakeAt: number;
+  now: number;
+}): boolean {
+  if (input.platform !== "doubao" || input.mode !== "image") return false;
+  if (input.loadedImageCount >= input.expectedImageCount) return false;
+  if (input.isGenerating) return false;
+  if (input.idleMs < DOUBAO_IMAGE_WAKE_INTERVAL_MS) return false;
+  return input.lastWakeAt === 0 || input.now - input.lastWakeAt >= DOUBAO_IMAGE_WAKE_INTERVAL_MS;
+}

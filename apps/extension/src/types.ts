@@ -81,6 +81,11 @@ export type ExpectNavigationMessage = {
   expecting: boolean;
 };
 
+export type ActivateTabMessage = {
+  type: "ACTIVATE_TAB";
+  jobId: string;
+};
+
 export type GptExistingConversationRedirectCheckMessage = {
   type: "CHECK_GPT_EXISTING_CONVERSATION_REDIRECT";
 };

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DOUBAO_IMAGE_MODE_LABELS,
   DOUBAO_VIDEO_MODE_LABELS,
+  DOUBAO_IMAGE_WAKE_INTERVAL_MS,
   DOUBAO_REFUSAL_NUDGE_MAX,
   DOUBAO_REFUSAL_NUDGE_STABLE_MS,
   doubaoContinueNudgePrompt,
@@ -12,7 +13,8 @@ import {
   matchesDoubaoModeLabel,
   normalizeDoubaoModeLabel,
   shouldNudgeDoubaoImageRefusal,
-  shouldNudgeDoubaoTextOnlyImageReply
+  shouldNudgeDoubaoTextOnlyImageReply,
+  shouldWakeDoubaoImageTab
 } from "../src/doubaoMode.js";
 
 describe("豆包模式按钮文案匹配", () => {
@@ -145,5 +147,32 @@ describe("豆包用户消息首行 JOB_ID 识别", () => {
     expect(isDoubaoUserTurnText("收到，但是我这边不能直接执行 JOB_ID: cy_db_haoge 的生图任务")).toBe(false);
     expect(isDoubaoUserTurnText("抱歉，我无法直接生成该 JOB_ID: cy_db_haoge 对应的图片")).toBe(false);
     expect(isDoubaoUserTurnText("")).toBe(false);
+  });
+});
+
+describe("豆包后台标签页唤醒触发懒加载", () => {
+  const base = {
+    platform: "doubao",
+    mode: "image",
+    loadedImageCount: 0,
+    expectedImageCount: 1,
+    isGenerating: false,
+    idleMs: DOUBAO_IMAGE_WAKE_INTERVAL_MS,
+    lastWakeAt: 0,
+    now: 100_000
+  };
+
+  it("豆包生图任务长时间无图时按固定间隔唤醒", () => {
+    expect(shouldWakeDoubaoImageTab(base)).toBe(true);
+    expect(shouldWakeDoubaoImageTab({ ...base, idleMs: DOUBAO_IMAGE_WAKE_INTERVAL_MS - 1 })).toBe(false);
+    expect(shouldWakeDoubaoImageTab({ ...base, lastWakeAt: base.now - DOUBAO_IMAGE_WAKE_INTERVAL_MS + 1 })).toBe(false);
+    expect(shouldWakeDoubaoImageTab({ ...base, lastWakeAt: base.now - DOUBAO_IMAGE_WAKE_INTERVAL_MS })).toBe(true);
+  });
+
+  it("已出齐图、仍在生成、非豆包或非图片任务不唤醒", () => {
+    expect(shouldWakeDoubaoImageTab({ ...base, loadedImageCount: 1 })).toBe(false);
+    expect(shouldWakeDoubaoImageTab({ ...base, isGenerating: true })).toBe(false);
+    expect(shouldWakeDoubaoImageTab({ ...base, platform: "gpt" })).toBe(false);
+    expect(shouldWakeDoubaoImageTab({ ...base, mode: "text" })).toBe(false);
   });
 });

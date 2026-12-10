@@ -10,6 +10,7 @@ import {
 import type { EmptyAssistantRecoveryMode } from "./recovery.js";
 import { shouldKeepTab } from "./tabLifecycle.js";
 import type {
+  ActivateTabMessage,
   ContentScriptPingMessage,
   DebugInspectMessage,
   DebugInspectResult,
@@ -205,6 +206,19 @@ async function handleMessage(message: unknown, sender: chrome.runtime.MessageSen
       }
     }
     return { ok: true };
+  }
+  if (isActivateTab(message)) {
+    const tabId = sender.tab?.id;
+    const worker = tabId === undefined ? undefined : workers.get(tabId);
+    if (!worker || worker.jobId !== message.jobId || tabId === undefined) {
+      return { ok: false, error: "activate_worker_mismatch" };
+    }
+    try {
+      await chrome.tabs.update(tabId, { active: true });
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "activate_tab_failed" };
+    }
   }
 
   const typed = message as { type?: string; paused?: boolean; platform?: JobPlatform; jobId?: string; tabId?: number };
@@ -729,6 +743,9 @@ async function handleProgress(message: JobProgressMessage, tabId?: number): Prom
       maxRefreshPerJob: config.maxRefreshPerJob
     });
     await postStatus(worker.jobId, { status: "refreshing", tabId, refreshCount: worker.refreshCount, workerId });
+    if (worker.platform === "doubao") {
+      try { await chrome.tabs.update(tabId, { active: true }); } catch { /* tab gone */ }
+    }
     await chrome.tabs.reload(tabId);
     await waitForTabComplete(tabId);
     const job = await api<Job>(`/jobs/${worker.jobId}`);
@@ -774,6 +791,9 @@ async function handleProgress(message: JobProgressMessage, tabId?: number): Prom
       refreshCount: worker.refreshCount,
       workerId
     });
+    if (worker.platform === "doubao") {
+      try { await chrome.tabs.update(tabId, { active: true }); } catch { /* tab gone */ }
+    }
     await chrome.tabs.reload(tabId);
     await waitForTabComplete(tabId);
     const job = await api<Job>(`/jobs/${worker.jobId}`);
@@ -1309,6 +1329,15 @@ function isTrace(message: unknown): message is JobTraceMessage {
 
 function isExpectNavigation(message: unknown): message is ExpectNavigationMessage {
   return Boolean(message && typeof message === "object" && (message as { type?: string }).type === "EXPECT_NAVIGATION");
+}
+
+function isActivateTab(message: unknown): message is ActivateTabMessage {
+  return Boolean(
+    message &&
+    typeof message === "object" &&
+    (message as { type?: string }).type === "ACTIVATE_TAB" &&
+    typeof (message as { jobId?: unknown }).jobId === "string"
+  );
 }
 
 function state(activePlatform: JobPlatform): PopupState {

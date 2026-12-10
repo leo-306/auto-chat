@@ -36,6 +36,7 @@ import {
   isDoubaoUserTurnText,
   doubaoContinueNudgePrompt,
   shouldNudgeDoubaoTextOnlyImageReply,
+  shouldWakeDoubaoImageTab,
   DOUBAO_MODE_SETTLE_MS,
   DOUBAO_NO_IMAGE_TOOL_MAX_RETRY,
   DOUBAO_REFUSAL_NUDGE_MAX
@@ -552,6 +553,7 @@ async function monitorJob(
   let doubaoRefusalNudges = doubaoRefusalNudgeCount(job.id);
   let lastTraceSignature = "";
   let mediaBlockedAt = 0;
+  let lastDoubaoWakeAt = 0;
   await traceJob(job.id, "monitor_started", {
     platform: job.platform,
     mode: job.mode,
@@ -1012,11 +1014,34 @@ async function monitorJob(
         return;
       }
 
+      const now = Date.now();
+      const idleMs = now - lastChangedAt;
+      if (shouldWakeDoubaoImageTab({
+        platform: job.platform,
+        mode: job.mode,
+        loadedImageCount: state.loadedImages.length,
+        expectedImageCount: job.expectedImageCount,
+        isGenerating: state.isGenerating,
+        idleMs,
+        lastWakeAt: lastDoubaoWakeAt,
+        now
+      })) {
+        lastDoubaoWakeAt = now;
+        await activateWorkerTab(job.id);
+        scrollDoubaoConversationToBottom();
+        await traceJob(job.id, "doubao_image_tab_woken", {
+          idleMs,
+          visibilityState: document.visibilityState,
+          loadedImageCount: state.loadedImages.length,
+          pageImageCount: state.pageImages.length
+        });
+      }
+
       const stallRecovery = selectMonitorStallRecovery({
         platform: job.platform,
         mode: job.mode,
         isGenerating: state.isGenerating,
-        idleMs: Date.now() - lastChangedAt,
+        idleMs,
         stallTimeoutMs: appConfig.stallTimeoutMs
       });
       if (stallRecovery) {
@@ -4060,6 +4085,30 @@ async function setExpectingNavigation(expecting: boolean): Promise<void> {
     // background may be temporarily unreachable during a service worker restart; the
     // navigation still proceeds, it just risks being misclassified as unexpected once.
   }
+}
+
+async function activateWorkerTab(jobId: string): Promise<void> {
+  try {
+    await chrome.runtime.sendMessage({ type: "ACTIVATE_TAB", jobId });
+  } catch {
+    // best-effort: activating the tab helps wake lazy-loaded image cards.
+  }
+}
+
+function scrollDoubaoConversationToBottom(): void {
+  const turns = [...document.querySelectorAll<HTMLElement>("[data-message-id]")];
+  const lastTurn = turns.at(-1);
+  if (lastTurn) {
+    lastTurn.scrollIntoView({ block: "end", behavior: "instant" as ScrollBehavior });
+    let parent: HTMLElement | null = lastTurn.parentElement;
+    for (let depth = 0; parent && depth < 12; depth += 1) {
+      if (parent.scrollHeight > parent.clientHeight + 20) {
+        parent.scrollTop = parent.scrollHeight;
+      }
+      parent = parent.parentElement;
+    }
+  }
+  window.scrollTo(0, document.documentElement.scrollHeight);
 }
 
 function sleep(ms: number): Promise<void> {
