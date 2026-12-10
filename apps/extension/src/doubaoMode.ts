@@ -63,6 +63,17 @@ export function isDoubaoApologyReply(platform: string, assistantText: string): b
   return platform === "doubao" && DOUBAO_APOLOGY_PATTERN.test(assistantText ?? "");
 }
 
+// 豆包消息节点 [data-message-id] 没有统一的 author-role 属性，只能靠首行 JOB_ID 区分用户消息。
+// 不能用整段 /JOB_ID:/：豆包拒绝生图时常常复述「不能直接执行 JOB_ID: xxx 的生图任务」，
+// 导致助手回复被误判成最新一条 user turn，scope 的 assistantIndex 变成 null，监控失明。
+// 图片/视频模式下，豆包会在用户气泡最前面自动拼上「生成图片：」「生成视频：」前缀，允许它出现在首行。
+const DOUBAO_USER_TURN_PREFIX =
+  /^(?:(?:生成图片|图片生成|图像生成|生成视频|视频生成)\s*[：:]\s*)?JOB_ID:\s*\S+/;
+
+export function isDoubaoUserTurnText(text: string): boolean {
+  return DOUBAO_USER_TURN_PREFIX.test((text ?? "").trimStart());
+}
+
 // 追问文案里必须带 JOB_ID，这不是凑数：产物图的归属靠「含 JOB_ID 的那条 user turn」
 // 圈定（findLatestJobConversationScope），下一条不含 JOB_ID 的 user turn 会把这一轮
 // 出图挡在 scope 外面，任务就永远采不到图。所以追问要自带 JOB_ID，才能把自己
@@ -70,11 +81,11 @@ export function isDoubaoApologyReply(platform: string, assistantText: string): b
 export function doubaoContinueNudgePrompt(jobId: string): string {
   return [
     `JOB_ID: ${jobId}`,
-    "继续，直接生成图片就行：不用解释原因，不用征求我的同意，也不要改写或优化上面的提示词。"
+    "继续生图，直接按上面的要求生成图片就行：不用解释原因，不用征求我的同意，也不要改写或优化上面的提示词。"
   ].join("\n");
 }
 
-// 追问不用刷新、也不用等冷却：一句「继续」把话接回去，多数情况下一轮就出图。
+// 追问不用刷新、也不用等冷却：重新切一次生图入口 + 一句「继续」把话接回去，多数情况下一轮就出图。
 // 给 3 次机会，仍不出图就交回原来的失败判定（failed_retryable）。
 export const DOUBAO_REFUSAL_NUDGE_MAX = 3;
 
@@ -82,7 +93,11 @@ export const DOUBAO_REFUSAL_NUDGE_MAX = 3;
 // 免得把一条正在生成的正常回复打断成两次请求。
 export const DOUBAO_REFUSAL_NUDGE_STABLE_MS = 8_000;
 
-export function shouldNudgeDoubaoImageRefusal(input: {
+// 豆包网页端 2026-12 改版后，第一次进入「图片生成」模式发送提示词，常常仍被当成普通对话
+// 回复一整段纯文字（不限于道歉或「没有生图工具」固定话术，比如「收到，但是我这边不能直接执行…」
+// 或「我已经把提示词整理好，要不要帮你…」）。只要在生图任务里 AI 已经回复结束、内容是纯文字
+// 且一张图都没有，稳定 8 秒后就重选一次生图入口并发送继续提示词。
+export function shouldNudgeDoubaoTextOnlyImageReply(input: {
   platform: string;
   mode: string;
   assistantText: string;
@@ -95,7 +110,9 @@ export function shouldNudgeDoubaoImageRefusal(input: {
   if (input.platform !== "doubao" || input.mode !== "image") return false;
   if (input.isGenerating || input.loadedImageCount > 0) return false;
   if (input.nudgeCount >= DOUBAO_REFUSAL_NUDGE_MAX) return false;
-  if (!isDoubaoApologyReply(input.platform, input.assistantText)) return false;
+  if (!input.assistantText.trim()) return false;
   return input.completedWithoutImagesAt > 0 &&
     input.now - input.completedWithoutImagesAt >= DOUBAO_REFUSAL_NUDGE_STABLE_MS;
 }
+
+export const shouldNudgeDoubaoImageRefusal = shouldNudgeDoubaoTextOnlyImageReply;

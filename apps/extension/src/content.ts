@@ -33,8 +33,9 @@ import {
   doubaoElementMatchesMode,
   normalizeDoubaoModeLabel,
   isDoubaoNoImageToolReply,
+  isDoubaoUserTurnText,
   doubaoContinueNudgePrompt,
-  shouldNudgeDoubaoImageRefusal,
+  shouldNudgeDoubaoTextOnlyImageReply,
   DOUBAO_MODE_SETTLE_MS,
   DOUBAO_NO_IMAGE_TOOL_MAX_RETRY,
   DOUBAO_REFUSAL_NUDGE_MAX
@@ -764,7 +765,9 @@ async function monitorJob(
       // 目标是图片/视频，模型却只回了一段「不会有产出」的文字并结束回答
       // （「我无法制作这类视频」「已达到请求上限」）：再等只会等到停滞或硬超时，
       // 直接收工并把原文当失败原因带回去。上限类按可重试上报，拒绝类交人工。
-      const mediaBlock = detectMediaBlock({
+      // 豆包生图任务在还有「重选生图入口 + 继续追问」次数时，refusal 类文字回复
+      // 往往是首次没真正进入生图模式导致的，不提前判 needs_manual，放给下面重切入口继续。
+      const rawMediaBlock = detectMediaBlock({
         mode: job.mode,
         assistantExists: state.assistantExists,
         assistantText: state.assistantText,
@@ -772,6 +775,12 @@ async function monitorJob(
         loadedImageCount: state.loadedImages.length,
         loadedVideoCount: state.loadedVideos.length
       });
+      const mediaBlock = (
+        job.platform === "doubao" &&
+        job.mode === "image" &&
+        rawMediaBlock === "refusal" &&
+        doubaoRefusalNudges < DOUBAO_REFUSAL_NUDGE_MAX
+      ) ? null : rawMediaBlock;
       if (mediaBlock) {
         const blockText = state.assistantText.replace(/\s+/g, " ").trim().slice(0, MEDIA_BLOCK_MAX_TEXT_LENGTH);
         if (!mediaBlockedAt) {
@@ -904,11 +913,10 @@ async function monitorJob(
           });
         }
 
-        // 豆包生图的软拒绝：只回一句「抱歉，我无法直接生成…你要吗？」把球踢回来，
-        // 页面从此没有任何 loading，等下去只会等满宽限期再判失败。
-        // 处理办法是按人接话的方式补一条「继续出图」的追问，把对话接着往下推。
-        // 追问期间不刷新、不重切模式；模式被吞掉时（占位符已经不是图片模式）先补一次。
-        if (shouldNudgeDoubaoImageRefusal({
+        // 豆包网页端改版后，首次进图片模式发送文案经常只回一整段纯文字（不限于道歉词）。
+        // 只要在生图任务里 AI 已经回复结束、内容是纯文字且一张图都没有，稳定后就重新点一次
+        // 生图入口并补发一条「继续生图」提示词，把对话切回真正的生图通道。
+        if (shouldNudgeDoubaoTextOnlyImageReply({
           platform: job.platform,
           mode: job.mode,
           assistantText: state.assistantText,
@@ -922,7 +930,7 @@ async function monitorJob(
           const reason = state.assistantText.replace(/\s+/g, " ").trim().slice(0, MEDIA_BLOCK_MAX_TEXT_LENGTH);
           await traceJob(job.id, "monitor_recovery_selected", {
             ...monitorSnapshot(job, state),
-            reason: "豆包用道歉把生图请求推回来了，按原提示词补一条「继续出图」的追问",
+            reason: "豆包生图任务回复结束但内容为纯文字，重新选择生图入口并发送继续提示词",
             replyText: reason,
             attempt: doubaoRefusalNudges,
             maxAttempts: DOUBAO_REFUSAL_NUDGE_MAX,
@@ -1686,12 +1694,16 @@ function findConversationTurns(): HTMLElement[] {
 }
 
 function isUserTurn(node: HTMLElement): boolean {
+  const isDoubaoReceive = node.getAttribute("data-testid") === "receive_message" ||
+    Boolean(node.querySelector('[data-testid="receive_message"]'));
+  const isDoubaoSend = node.getAttribute("data-testid") === "send_message" ||
+    Boolean(node.querySelector('[data-testid="send_message"]'));
   return gptConversationTurnRole(node) === "user" ||
     node.getAttribute("data-turn") === "user" ||
     node.getAttribute("data-message-author-role") === "user" ||
     node.tagName.toLowerCase() === "user-query" ||
     Boolean(node.querySelector("[data-message-author-role='user']")) ||
-    (node.hasAttribute("data-message-id") && /JOB_ID:/.test(node.innerText || ""));
+    (node.hasAttribute("data-message-id") && !isDoubaoReceive && (isDoubaoSend || isDoubaoUserTurnText(node.innerText || "")));
 }
 
 function isAssistantTurn(node: HTMLElement): boolean {
@@ -1953,14 +1965,19 @@ async function retryDoubaoImageInPlace(job: Job): Promise<void> {
   });
 }
 
-// 豆包只回一句「抱歉，我无法直接生成…你要吗？」时，按人接话的方式补一条追问，
-// 把「要么优化提示词、要么继续调细节」这个岔口直接堵掉，让它接着出图。
+// 豆包生图任务回复结束但只输出纯文字时，按改版后的实际行为重新点一次「图片生成」入口、
+// 确认目标生图模型，再发一条带 JOB_ID 的继续提示词让它接着出图。
 // 追问文案本身带 JOB_ID：既让这一轮成为新的 scope 锚点（否则采不到图），
 // 也正好用 countJobUserTurns 判断这次到底发出去了没有。
 async function nudgeDoubaoContinue(job: Job): Promise<void> {
-  // 软拒绝常常是会话模式被吞回文本模式的表现；占位符已经不是图片模式就先补一次。
-  // 这里不 force 重点 chip：模式还在时重点一次纯属多余的风险。
-  if (!isDoubaoImageModeActive()) await enterDoubaoImageMode();
+  await enterDoubaoImageMode({ force: true });
+  try {
+    await selectDoubaoModel(readDoubaoImageModel(job.metadata), DOUBAO_MODEL_TRIGGER_SELECTOR, job.id);
+  } catch (error) {
+    await traceJob(job.id, "doubao_nudge_model_select_skipped", {
+      reason: error instanceof Error ? error.message : String(error)
+    });
+  }
 
   const prompt = doubaoContinueNudgePrompt(job.id);
   const userTurnsBefore = countJobUserTurns(job.id);

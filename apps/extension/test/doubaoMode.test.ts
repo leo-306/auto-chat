@@ -8,9 +8,11 @@ import {
   doubaoElementMatchesMode,
   isDoubaoApologyReply,
   isDoubaoNoImageToolReply,
+  isDoubaoUserTurnText,
   matchesDoubaoModeLabel,
   normalizeDoubaoModeLabel,
-  shouldNudgeDoubaoImageRefusal
+  shouldNudgeDoubaoImageRefusal,
+  shouldNudgeDoubaoTextOnlyImageReply
 } from "../src/doubaoMode.js";
 
 describe("豆包模式按钮文案匹配", () => {
@@ -107,12 +109,41 @@ describe("豆包「抱歉」软拒绝追问", () => {
     expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, completedWithoutImagesAt: 0 })).toBe(false);
   });
 
-  it("追问次数用满、已经出图、还在生成、非图片任务都不再追问", () => {
+  it("追问次数用满、已经出图、还在生成、空回复、非图片任务都不再追问", () => {
     expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, nudgeCount: DOUBAO_REFUSAL_NUDGE_MAX })).toBe(false);
     expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, loadedImageCount: 1 })).toBe(false);
     expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, isGenerating: true })).toBe(false);
     expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, mode: "video" })).toBe(false);
     expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, platform: "gpt" })).toBe(false);
-    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, assistantText: "图片已生成，见上方。" })).toBe(false);
+    expect(shouldNudgeDoubaoImageRefusal({ ...baseCase, assistantText: "   " })).toBe(false);
+  });
+
+  it("任意全文字回复（无道歉词、无固定工具报错）在回复结束且无图时也触发追问", () => {
+    const plainTextReply =
+      "收到，但是我这边不能直接执行 JOB_ID: cy_db_haoge 的生图任务，我已经把这份提示词原样整理好，要不要我帮你追加进配置文件？";
+    expect(isDoubaoApologyReply("doubao", plainTextReply)).toBe(false);
+    expect(isDoubaoNoImageToolReply("doubao", plainTextReply)).toBe(false);
+    expect(shouldNudgeDoubaoTextOnlyImageReply({ ...baseCase, assistantText: plainTextReply })).toBe(true);
+    expect(shouldNudgeDoubaoTextOnlyImageReply({ ...baseCase, assistantText: "图片已生成，见上方。" })).toBe(true);
+    expect(shouldNudgeDoubaoTextOnlyImageReply({
+      ...baseCase,
+      assistantText: "图片已生成，见上方。",
+      loadedImageCount: 1
+    })).toBe(false);
+  });
+});
+
+describe("豆包用户消息首行 JOB_ID 识别", () => {
+  it("识别用户发送的 JOB_ID 首行及豆包模式前缀", () => {
+    expect(isDoubaoUserTurnText("JOB_ID: cy_db_haoge\n请直接生成一张图片")).toBe(true);
+    expect(isDoubaoUserTurnText("生成图片：JOB_ID: cy_db_haoge\n请直接生成一张图片")).toBe(true);
+    expect(isDoubaoUserTurnText("生成图片: JOB_ID: cy_db_haoge\n继续生图")).toBe(true);
+    expect(isDoubaoUserTurnText("生成视频：JOB_ID: vid_001\n镜头推进")).toBe(true);
+  });
+
+  it("助手回复正文里复述 JOB_ID 时不误判为用户消息", () => {
+    expect(isDoubaoUserTurnText("收到，但是我这边不能直接执行 JOB_ID: cy_db_haoge 的生图任务")).toBe(false);
+    expect(isDoubaoUserTurnText("抱歉，我无法直接生成该 JOB_ID: cy_db_haoge 对应的图片")).toBe(false);
+    expect(isDoubaoUserTurnText("")).toBe(false);
   });
 });
