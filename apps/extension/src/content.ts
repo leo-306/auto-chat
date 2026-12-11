@@ -4,8 +4,11 @@ import { findGeminiSendControl, isGeminiSendDisabled } from "./gemini.js";
 import {
   isGeminiModelApplied,
   isGeminiModelTriggerLabel,
+  isGeminiThinkingMenuItemLabel,
   matchGeminiModelOption,
-  readGeminiModel
+  matchGeminiThinkingOption,
+  readGeminiModel,
+  readGeminiThinking
 } from "./geminiModel.js";
 import {
   isGeminiVideoModeChipLabel,
@@ -2581,6 +2584,7 @@ async function fillPromptPasteSourcesAndSendGemini(job: Job, prompt: string): Pr
   // 再选模型（聊天模式也有这个下拉，所以放在 if 外面），最后设尺寸。
   if (job.mode === "video") await enterGeminiVideoMode(job);
   await applyGeminiModel(job);
+  await applyGeminiThinking(job);
   if (job.mode === "video") await applyGeminiVideoRatio(job);
 
   await report(job.id, "sending_prompt");
@@ -2787,7 +2791,8 @@ async function applyGeminiModel(job: Job): Promise<void> {
     closeGeminiOverlay();
     throw new Error(match.errorMessage);
   }
-  options[match.index]!.click();
+  // 新版菜单项是 Angular 自定义元素，单纯 .click() 不会触发选择，需要完整的指针事件序列。
+  fireGeminiPointerClick(options[match.index]!);
 
   const applied = await waitUntilTruthy(() => {
     const current = findGeminiModelTrigger();
@@ -2799,6 +2804,55 @@ async function applyGeminiModel(job: Job): Promise<void> {
     throw new Error(`Gemini 模型未切到「${model}」，当前是「${current ? elementLabel(current) : "未知"}」。`);
   }
   await traceJob(job.id, "gemini_model_applied", { model, trigger: elementLabel(applied) });
+}
+
+function fireGeminiPointerClick(element: HTMLElement): void {
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+    const Ctor = type.startsWith("pointer") ? PointerEvent : MouseEvent;
+    element.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, composed: true, view: window, button: 0 }));
+  }
+}
+
+// 思考等级：模式选择器里的二级菜单。先打开选择器，点「思考等级」，再在子菜单里选。
+async function applyGeminiThinking(job: Job): Promise<void> {
+  const wanted = readGeminiThinking(job.metadata);
+  if (!wanted) return;
+
+  const trigger = await waitUntilTruthy(findGeminiModelTrigger, 8_000);
+  if (!trigger) throw new Error("Gemini 模式选择器未找到，无法设置思考等级。");
+
+  fireGeminiPointerClick(trigger);
+  const first = await waitUntilTruthy(() => {
+    const items = findGeminiOverlayItems();
+    return items.length > 0 ? items : null;
+  }, 5_000);
+  if (!first) throw new Error("Gemini 模式选择器打开后没有选项。");
+
+  const level = first.find(item => isGeminiThinkingMenuItemLabel(elementLabel(item)));
+  if (!level) {
+    await traceJob(job.id, "gemini_thinking_probe", { stage: "menu", options: first.map(item => elementLabel(item).slice(0, 60)) });
+    closeGeminiOverlay();
+    throw new Error("Gemini 下拉里没有「思考等级」。");
+  }
+
+  const firstLabels = new Set(first.map(elementLabel));
+  fireGeminiPointerClick(level);
+  await new Promise(resolve => setTimeout(resolve, 800));
+  const submenu = findGeminiOverlayItems();
+  const fresh = submenu.filter(item => !firstLabels.has(elementLabel(item)));
+  const pool = fresh.length > 0 ? fresh : submenu;
+
+  const match = matchGeminiThinkingOption(pool.map(elementLabel), wanted);
+  if ("errorMessage" in match) {
+    await traceJob(job.id, "gemini_thinking_probe", { stage: "submenu", wanted, options: pool.map(item => elementLabel(item).slice(0, 60)) });
+    closeGeminiOverlay();
+    throw new Error(match.errorMessage);
+  }
+  const hit = pool[match.index]!;
+  fireGeminiPointerClick(hit);
+  await new Promise(resolve => setTimeout(resolve, 800));
+  closeGeminiOverlay();
+  await traceJob(job.id, "gemini_thinking_applied", { wanted, option: elementLabel(hit).slice(0, 60) });
 }
 
 // 视频模式的参考图：尺寸下拉左边有个「图片+」图标按钮。

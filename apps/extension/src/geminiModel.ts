@@ -37,7 +37,40 @@ export function isGeminiModelTriggerLabel(label: string): boolean {
   const text = normalize(label);
   if (!text || text.length > 40) return false;
   if (/\d+\s*[:：]\s*\d+/.test(text)) return false;
+  // 新版 Gemini 把模型下拉改成「模式选择器」，按钮文案形如
+  // "Hydrogen 打开模式选择器，当前模式为“Hydrogen”"，模型名不再带 Flash/Pro 字样。
+  if (/模式选择器|mode\s*(picker|selector)/i.test(text)) return true;
   return detectGeminiModelFamily(text) !== null;
+}
+
+// 模式选择器里的「思考等级」子菜单入口（新版 Gemini）。
+export function isGeminiThinkingMenuItemLabel(label: string): boolean {
+  return /思考等级|thinking\s*level/i.test(normalize(label));
+}
+
+export function readGeminiThinking(metadata: Record<string, unknown>): string | undefined {
+  for (const key of ["geminiThinking", "thinking"]) {
+    const value = metadata[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+// 思考等级选项的文案是「等级 + 一句说明」（例如 "低 快速、高效"），按子串匹配。
+export function matchGeminiThinkingOption(optionTexts: string[], wanted: string): GeminiModelMatch {
+  const want = normalize(wanted).toLowerCase();
+  const texts = optionTexts.map(text => normalize(text).toLowerCase());
+  // 先认「等级名」本身（选项开头），再退到子串：否则想选「高」会误中「低 快速、高效」。
+  const index = [
+    texts.findIndex(text => text === want || text.startsWith(`${want} `)),
+    texts.findIndex(text => text.startsWith(want)),
+    texts.findIndex(text => text.includes(want))
+  ].find(i => i >= 0) ?? -1;
+  if (index >= 0) return { index };
+  const readable = optionTexts.map(text => normalize(text)).filter(Boolean).join("、");
+  return {
+    errorMessage: `Gemini 思考等级「${wanted}」不在选项里。读到的选项：${readable || "（未读到）"}`
+  };
 }
 
 export type GeminiModelMatch = { index: number } | { errorMessage: string };

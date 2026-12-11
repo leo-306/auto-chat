@@ -171,6 +171,17 @@ Gemini 文本任务示例：
 
 `platform` 省略时默认为 `gpt`，`mode` 省略时默认为 `image`。GPT 和 Gemini 都支持文本输入，可选附带 `sourceImages`；`image` 模式输出图片，`text` 模式通过插件点击响应的复制按钮获取文本。若剪贴板仍是以 `auto-chat` 开头的旧命令文本，插件会忽略该内容并继续等待真实复制结果，仍然取不到时才失败。
 
+Gemini 可以指定模型和思考等级（写在 `metadata` 里，也可用 CLI 参数）：
+
+```bash
+auto-chat add examples/gemini-model-job.json --replace
+auto-chat add examples/gemini-text-job.json --replace --model Hydrogen --thinking 低
+```
+
+- `metadata.geminiModel`（`--model`）：在输入框右下角的「模式选择器」里选模式，按名称子串匹配（如 `Hydrogen`、`Neon`、`Carbon`；旧版下拉可用 `3.1 Pro` 之类）。账号没有权限的模式会因选不到而失败，错误里会列出读到的选项。
+- `metadata.geminiThinking`（`--thinking`）：在模式选择器的「思考等级」子菜单里选，按子串匹配选项文案（如 `低`）。
+- 两者都是可选的；不写就沿用页面当前选择。选项名取决于 Gemini 页面和账号，找不到时 trace 里会有 `gemini_model_probe` / `gemini_thinking_probe` 事件记录读到的选项。
+
 Gemini 带 `sourceImages` 的任务不会打开文件选择器。插件会把参考图直接粘贴到 Gemini 输入框，等待发送按钮解除禁用后再提交。Gemini 纯文本任务也会在提交后确认当前 `JOB_ID` 的用户消息已出现在对话中。
 
 创建任务：
