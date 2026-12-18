@@ -1451,7 +1451,9 @@ function findLoadedImages(root: ParentNode): HTMLImageElement[] {
 }
 
 function findGeneratedImagesInOrder(root: ParentNode): HTMLImageElement[] {
-  const cards = [...root.querySelectorAll<HTMLElement>(".group\\/imagegen-image, [id^='image-'], generated-image, single-image")];
+  const cards = [...root.querySelectorAll<HTMLElement>(
+    ".group\\/imagegen-image, [id^='image-'], generated-image, single-image, [data-testid='image-media-container']"
+  )];
   const images = cards
     .map(card => findGeneratedImageElements(card)[0])
     .filter((image): image is HTMLImageElement => Boolean(image));
@@ -1487,7 +1489,9 @@ function findGeneratedImageElements(root: ParentNode): HTMLImageElement[] {
       const hasGeneratedAlt = /Generated image/i.test(img.alt);
       const hasGeminiGeneratedAlt = /AI generated/i.test(img.alt);
       const isDecorative = /gstatic\.com\/lamda\/images\/gemini|googleusercontent\.com\/a\//i.test(src);
-      const inGeneratedContainer = Boolean(img.closest(".group\\/imagegen-image, [id^='image-'], generated-image, single-image"));
+      const inGeneratedContainer = Boolean(
+        img.closest(".group\\/imagegen-image, [id^='image-'], generated-image, single-image, [data-testid='image-media-container']")
+      );
       return Boolean(src) && !isDecorative &&
         (hasEstuarySource || hasGeminiBlob || hasDoubaoGenSource || inGeneratedContainer || ((hasGeneratedAlt || hasGeminiGeneratedAlt) && largeEnough));
     });
@@ -1706,7 +1710,9 @@ function findConversationTurns(): HTMLElement[] {
   // an A/B response-quality comparison ("Which response is more helpful?"),
   // rendering two full candidate answers (each with its own image) side by
   // side instead of one.
-  const geminiTurns = [...document.querySelectorAll<HTMLElement>("user-query, model-response, dual-model-response")];
+  const geminiTurns = [...document.querySelectorAll<HTMLElement>(
+    "user-query, model-response, dual-model-response, section[data-test-id='user-query'], section[data-test-id='model-response'], section[data-test-id='dual-model-response']"
+  )];
   if (geminiTurns.length > 0) return geminiTurns;
   // 纯出图的那条助手消息没有任何文字，只挂一张生成图。早先按 innerText 过滤，
   // 这条消息会被当成空行丢掉，于是「本次任务的 assistant turn」不存在——图片明明
@@ -1726,6 +1732,7 @@ function isUserTurn(node: HTMLElement): boolean {
   return gptConversationTurnRole(node) === "user" ||
     node.getAttribute("data-turn") === "user" ||
     node.getAttribute("data-message-author-role") === "user" ||
+    node.getAttribute("data-test-id") === "user-query" ||
     node.tagName.toLowerCase() === "user-query" ||
     Boolean(node.querySelector("[data-message-author-role='user']")) ||
     (node.hasAttribute("data-message-id") && !isDoubaoReceive && (isDoubaoSend || isDoubaoUserTurnText(node.innerText || "")));
@@ -1735,6 +1742,8 @@ function isAssistantTurn(node: HTMLElement): boolean {
   return gptConversationTurnRole(node) === "assistant" ||
     node.getAttribute("data-turn") === "assistant" ||
     node.getAttribute("data-message-author-role") === "assistant" ||
+    node.getAttribute("data-test-id") === "model-response" ||
+    node.getAttribute("data-test-id") === "dual-model-response" ||
     node.tagName.toLowerCase() === "model-response" ||
     node.tagName.toLowerCase() === "dual-model-response" ||
     Boolean(node.querySelector("[data-message-author-role='assistant'], .agent-turn")) ||
@@ -2594,11 +2603,92 @@ async function fillPromptPasteSourcesAndSendGemini(job: Job, prompt: string): Pr
   }
 
   if (await submitGeminiPromptWithFallback(job, composer, prompt)) return;
+  await traceJob(job.id, "gemini_submit_failed_diagnostics", describeGeminiSubmitState(job.id));
   if (job.sourceImages.length > 0) {
     throw new RetryableJobError("Gemini send control was not ready after image upload.");
   }
 
   throw new RetryableJobError(`Prompt was filled but no submitted Gemini user turn appeared.`);
+}
+
+function describeGeminiSubmitState(jobId: string): Record<string, unknown> {
+  const jobIdEl = [...document.querySelectorAll<HTMLElement>("*")]
+    .find(el => {
+      const txt = el.textContent || "";
+      return txt.includes(jobId) && ![...el.children].some(child => (child.textContent || "").includes(jobId));
+    }) ?? null;
+  const ancestry: Array<Record<string, unknown>> = [];
+  let cur: HTMLElement | null = jobIdEl;
+  for (let i = 0; cur && i < 10; i += 1) {
+    const attrs: Record<string, string> = {};
+    for (const attr of [...cur.attributes]) {
+      if (attr.name !== "class" && attr.name !== "style") {
+        attrs[attr.name] = attr.value.slice(0, 60);
+      }
+    }
+    ancestry.push({
+      depth: i,
+      tag: cur.tagName.toLowerCase(),
+      attrs,
+      childCount: cur.children.length,
+      siblingCount: cur.parentElement?.children.length ?? 0,
+      textLen: (cur.innerText || "").length
+    });
+    cur = cur.parentElement;
+  }
+  const imgs = [...document.querySelectorAll<HTMLImageElement>("img")]
+    .filter(img => img.naturalWidth >= 200 || img.width >= 200)
+    .slice(0, 5)
+    .map(img => {
+      const pAttrs: Array<Record<string, unknown>> = [];
+      let p: HTMLElement | null = img.parentElement;
+      for (let i = 0; p && i < 6; i += 1) {
+        const attrs: Record<string, string> = {};
+        for (const attr of [...p.attributes]) {
+          if (attr.name !== "class" && attr.name !== "style") attrs[attr.name] = attr.value.slice(0, 50);
+        }
+        pAttrs.push({ tag: p.tagName.toLowerCase(), attrs, childCount: p.children.length });
+        p = p.parentElement;
+      }
+      return {
+        src: (img.currentSrc || img.src || "").slice(0, 100),
+        w: img.naturalWidth || img.width,
+        h: img.naturalHeight || img.height,
+        alt: (img.alt || "").slice(0, 60),
+        parents: pAttrs
+      };
+    });
+  const conversationSections = [...document.querySelectorAll<HTMLElement>('article[aria-label="Conversation"] section, [data-testid="latest-turn-exchange"] section, section[data-test-id]')]
+    .slice(0, 10)
+    .map(sec => {
+      const attrs: Record<string, string> = {};
+      for (const attr of [...sec.attributes]) {
+        if (attr.name !== "class" && attr.name !== "style") attrs[attr.name] = attr.value.slice(0, 60);
+      }
+      return { attrs, text: (sec.innerText || "").slice(0, 80) };
+    });
+  const imageContainerButtons = [...document.querySelectorAll<HTMLElement>('[data-testid="image-media-container"] button, [data-testid="image-media-container"] [role="button"], [data-testid="image-media-container"] a')]
+    .map(b => ({
+      tag: b.tagName.toLowerCase(),
+      text: (b.innerText || "").trim().slice(0, 40),
+      aria: (b.getAttribute("aria-label") || "").slice(0, 60),
+      title: (b.getAttribute("title") || "").slice(0, 40),
+      testId: b.getAttribute("data-testid") || b.getAttribute("data-test-id") || null,
+      present: isPresentInLayout(b)
+    }));
+  const composerButtons = geminiScopeButtons(geminiComposerScope()).map(b => ({
+    tag: b.tagName.toLowerCase(),
+    text: (b.innerText || "").trim().slice(0, 40),
+    aria: (b.getAttribute("aria-label") || "").slice(0, 60),
+    testId: b.getAttribute("data-testid") || b.getAttribute("data-test-id") || null,
+    disabled: b.hasAttribute("disabled") || b.getAttribute("aria-disabled") === "true"
+  }));
+  return {
+    href: location.href,
+    conversationSections,
+    imageContainerButtons,
+    composerButtons
+  };
 }
 
 // Gemini 的视频生成入口在输入框的「+」菜单里（Create video），点完输入框上会多出
@@ -2952,6 +3042,30 @@ async function waitForGeminiUploadReady(jobId: string): Promise<void> {
   throw new Error("Gemini image upload did not finish before timeout.");
 }
 
+function insertEditableText(composer: HTMLElement, prompt: string): void {
+  selectEditableContents(composer);
+  if (location.hostname.includes("gemini.google.com") && prompt.includes("\n")) {
+    const lines = prompt.split("\n");
+    let ok = true;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (i > 0) {
+        composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+        document.execCommand("insertLineBreak", false);
+      }
+      if (lines[i] && !document.execCommand("insertText", false, lines[i])) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && (composer.textContent || "").trim()) return;
+    selectEditableContents(composer);
+  }
+  if (!document.execCommand("insertText", false, prompt)) {
+    composer.textContent = prompt;
+    composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+  }
+}
+
 function fillPrompt(prompt: string): HTMLElement | HTMLTextAreaElement {
   const composer = findComposer();
   if (!composer) throw new Error("Composer was not found.");
@@ -2960,11 +3074,7 @@ function fillPrompt(prompt: string): HTMLElement | HTMLTextAreaElement {
     composer.value = prompt;
     composer.dispatchEvent(new Event("input", { bubbles: true }));
   } else {
-    selectEditableContents(composer);
-    if (!document.execCommand("insertText", false, prompt)) {
-      composer.textContent = prompt;
-      composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
-    }
+    insertEditableText(composer, prompt);
   }
   return composer;
 }
@@ -3301,13 +3411,17 @@ function elementViewportPoint(element: HTMLElement): { x: number; y: number } | 
 
 async function downloadGeminiFullSizeImage(image: HTMLImageElement): Promise<Blob> {
   const button = findGeminiDownloadButton(image);
-  if (!button) throw new Error("Gemini's \"Download full-sized image\" button was not found for this image.");
+  const overflowButton = button ? null : findGeminiImageOverflowButton(image);
+  if (!button && !overflowButton) {
+    throw new Error("Gemini's \"Download full-sized image\" button was not found for this image.");
+  }
   const hoverPoint = elementCenterPoint(image);
   if (!hoverPoint) throw new Error("Gemini's generated image has no on-screen position to hover.");
   if (activeJob) {
     await traceJob(activeJob.id, "gemini_download_button_found", {
       sourceId: imageKey(image),
-      button: describeNodeForTrace(button),
+      button: describeNodeForTrace((button ?? overflowButton)!),
+      viaOverflowMenu: Boolean(overflowButton),
       hoverPoint
     });
   }
@@ -3315,17 +3429,37 @@ async function downloadGeminiFullSizeImage(image: HTMLImageElement): Promise<Blo
   return requestHoverClickDownload(
     hoverPoint,
     async () => {
-      const point = await waitUntilTruthy(() => {
-        const hoveredButton = findGeminiDownloadButton(image);
-        return hoveredButton && isVisible(hoveredButton) ? elementViewportPoint(hoveredButton) : null;
+      if (button) {
+        const point = await waitUntilTruthy(() => {
+          const hoveredButton = findGeminiDownloadButton(image);
+          return hoveredButton && isVisible(hoveredButton) ? elementViewportPoint(hoveredButton) : null;
+        }, 5_000);
+        if (!point && activeJob) {
+          await traceJob(activeJob.id, "gemini_download_button_not_visible_after_hover", {
+            sourceId: imageKey(image),
+            button: findGeminiDownloadButton(image) ? describeNodeForTrace(findGeminiDownloadButton(image)!) : null
+          });
+        }
+        return point;
+      }
+
+      const menuBtn = await waitUntilTruthy(() => {
+        const btn = findGeminiImageOverflowButton(image);
+        return btn && isPresentInLayout(btn) ? btn : null;
       }, 5_000);
-      if (!point && activeJob) {
-        await traceJob(activeJob.id, "gemini_download_button_not_visible_after_hover", {
+      if (!menuBtn) return null;
+      menuBtn.click();
+      const menuItemPoint = await waitUntilTruthy(() => {
+        const item = findGeminiDownloadMenuItem();
+        return item && isVisible(item) ? elementViewportPoint(item) : null;
+      }, 5_000);
+      if (!menuItemPoint && activeJob) {
+        await traceJob(activeJob.id, "gemini_download_menu_item_not_found", {
           sourceId: imageKey(image),
-          button: findGeminiDownloadButton(image) ? describeNodeForTrace(findGeminiDownloadButton(image)!) : null
+          overlayItems: findGeminiOverlayItems().map(el => elementAccessibleLabel(el).slice(0, 60))
         });
       }
-      return point;
+      return menuItemPoint;
     },
     "Gemini full-size image download",
     GEMINI_IMAGE_DOWNLOAD_CAPTURE_TIMEOUT_MS
@@ -3921,7 +4055,9 @@ async function waitUntilTruthy<T>(check: () => T | null, timeoutMs: number): Pro
 }
 
 function findGeminiDownloadButton(image: HTMLImageElement): HTMLElement | null {
-  const container = image.closest<HTMLElement>(".group\\/imagegen-image, [id^='image-'], generated-image, single-image") ?? image.parentElement;
+  const container = image.closest<HTMLElement>(
+    ".group\\/imagegen-image, [id^='image-'], generated-image, single-image, [data-testid='image-media-container']"
+  ) ?? image.parentElement;
   if (!container) return null;
   const candidates = [...container.querySelectorAll<HTMLElement>("button,[role='button'],a")];
   return candidates.find(element => {
@@ -3934,6 +4070,22 @@ function findGeminiDownloadButton(image: HTMLImageElement): HTMLElement | null {
     // display:none/visibility:hidden and has real dimensions.
     return isPresentInLayout(element) && /download full|download full-sized image|下载原图|下载完整/i.test(label);
   }) ?? null;
+}
+
+function findGeminiImageOverflowButton(image: HTMLImageElement): HTMLElement | null {
+  const container = image.closest<HTMLElement>(
+    "[data-testid='image-media-container'], .group\\/imagegen-image, [id^='image-'], generated-image, single-image"
+  ) ?? image.parentElement;
+  if (!container) return null;
+  return container.querySelector<HTMLElement>("button[data-testid='image-overflow-menu-button']") ??
+    [...container.querySelectorAll<HTMLElement>("button,[role='button']")]
+      .find(el => isPresentInLayout(el) && /more options|更多选项/i.test(elementAccessibleLabel(el))) ??
+    null;
+}
+
+function findGeminiDownloadMenuItem(): HTMLElement | null {
+  const items = findGeminiOverlayItems();
+  return items.find(el => /download full|download|下载原图|下载/i.test(elementAccessibleLabel(el))) ?? null;
 }
 
 // 只在预览浮层内部找按钮。整页找是上一版的老 bug：预览没打开时页面上还有
@@ -4018,7 +4170,9 @@ function elementAccessibleLabel(element: HTMLElement): string {
 
 function imageCandidates(image: HTMLImageElement): string[] {
   const values: string[] = [];
-  const container = image.closest<HTMLElement>(".group\\/imagegen-image, [id^='image-'], generated-image, single-image") ?? image.parentElement;
+  const container = image.closest<HTMLElement>(
+    ".group\\/imagegen-image, [id^='image-'], generated-image, single-image, [data-testid='image-media-container']"
+  ) ?? image.parentElement;
   for (const element of [image, container].filter((el): el is HTMLElement => Boolean(el))) {
     for (const attribute of ["data-full-size-url", "data-download-url", "data-original-src", "data-src"]) {
       const value = element.getAttribute(attribute);
