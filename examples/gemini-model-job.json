@@ -1,0 +1,11 @@
+{
+  "id": "gemini_model_thinking_test_001",
+  "platform": "gemini",
+  "mode": "text",
+  "prompt": "用一句话解释什么是均值回归。",
+  "sourceImages": [],
+  "metadata": {
+    "geminiModel": "Hydrogen",
+    "geminiThinking": "低"
+  }
+}

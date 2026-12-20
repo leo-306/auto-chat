@@ -33,6 +33,7 @@ type CliOptions = {
   autoId: boolean;
   platform?: JobPlatform;
   model?: string;
+  thinking?: string;
   ratio?: string;
   duration?: number;
 };
@@ -111,6 +112,10 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       // 模型的 metadata key 也按平台分：豆包是图片/视频模型选择器，Gemini 是输入框右下角那个下拉。
       const key = body.platform === "gemini" ? "geminiModel" : "doubaoModel";
       body.metadata = { ...(body.metadata ?? {}), [key]: options.model };
+    }
+    if (options.thinking) {
+      // 思考等级目前只有 Gemini 的模式选择器有。
+      body.metadata = { ...(body.metadata ?? {}), geminiThinking: options.thinking };
     }
     if (options.ratio) {
       // 尺寸的 metadata key 按平台分：豆包是「比例 · 时长」面板，Gemini 是视频尺寸下拉。
@@ -669,6 +674,7 @@ function parseOptions(args: string[]): CliOptions {
   const rawPlatform = readFlag(args, "--platform");
   const rawModel = readFlag(args, "--model")?.trim();
   const rawRatio = readFlag(args, "--ratio")?.trim();
+  const rawThinking = readFlag(args, "--thinking")?.trim();
   const rawDuration = readFlag(args, "--duration")?.trim();
   return {
     json: args.includes("--json"),
@@ -676,6 +682,7 @@ function parseOptions(args: string[]): CliOptions {
     autoId: args.includes("--auto-id"),
     platform: rawPlatform ? JobPlatformSchema.parse(rawPlatform) : undefined,
     model: rawModel ? rawModel : undefined,
+    thinking: rawThinking ? rawThinking : undefined,
     ratio: rawRatio ? rawRatio : undefined,
     duration: rawDuration ? parseDurationArg(rawDuration) : undefined
   };
@@ -696,7 +703,7 @@ function readFlag(args: string[], flag: string): string | undefined {
 }
 
 export function positionalArgs(args: string[]): string[] {
-  const flagsWithValues = new Set(["--file", "--platform", "--model", "--ratio", "--duration"]);
+  const flagsWithValues = new Set(["--file", "--platform", "--model", "--thinking", "--ratio", "--duration"]);
   const values: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
@@ -1167,6 +1174,7 @@ Usage:
   auto-chat add <job.json> [--replace] [--auto-id] [--json]
   auto-chat add <job.json> [--platform gpt|gemini|doubao]
   auto-chat add <job.json> [--model "Seedream 5.5"]（模型：豆包写入 metadata.doubaoModel，Gemini 写入 metadata.geminiModel，如 "3.1 Pro"）
+  auto-chat add <job.json> [--thinking "低"]（Gemini 思考等级，写入 metadata.geminiThinking；子串匹配模式选择器里「思考等级」的选项）
   auto-chat add <job.json> [--ratio 16:9]（视频尺寸：豆包写入 metadata.doubaoVideoRatio，Gemini 写入 metadata.geminiVideoRatio）
   auto-chat add <job.json> [--duration 8]（仅豆包视频模式，等价于 metadata.doubaoVideoDuration；Gemini 没有时长控件）
   (豆包时长范围 4~15s，只有 --model "Seedance 2.5" 能到 30s，超出上限会被压到该模型的最大值)

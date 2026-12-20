@@ -225,6 +225,8 @@ Gemini text task:
 
 ```bash
 auto-chat add examples/gemini-text-job.json --replace
+# Optional: pick the Gemini mode and thinking level (see docs/agent-integration.md)
+# auto-chat add examples/gemini-text-job.json --replace --model Hydrogen --thinking 低
 auto-chat dispatch --platform gemini gemini_text_test_001
 auto-chat listen gemini_text_test_001
 ```

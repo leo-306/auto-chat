@@ -260,6 +260,8 @@ data/jobs/text_test_001/outputs/output-01.txt
 
 ```bash
 auto-chat add examples/gemini-text-job.json --replace
+# 可选：指定 Gemini 模式和思考等级（见 docs/agent-integration.md）
+# auto-chat add examples/gemini-text-job.json --replace --model Hydrogen --thinking 低
 auto-chat dispatch --platform gemini gemini_text_test_001
 auto-chat listen gemini_text_test_001
 ```

@@ -61,6 +61,7 @@ auto-chat add examples/text-job.json --replace
 auto-chat add examples/job.json --replace
 auto-chat add examples/gemini-job.json --replace
 auto-chat add examples/gemini-text-job.json --replace
+auto-chat add examples/gemini-model-job.json --replace   # Gemini 指定模式 + 思考等级
 auto-chat list
 auto-chat show <jobId>
 auto-chat doctor <jobId>
